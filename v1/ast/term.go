@@ -372,6 +372,8 @@ func CopyValue(v Value) Value {
 		return v.Copy()
 	case *object:
 		return v.Copy()
+	case *lazyObj:
+		return v.Copy()
 	case *ArrayComprehension:
 		return v.Copy()
 	case *ObjectComprehension:
@@ -529,6 +531,19 @@ func IsScalar(v Value) bool {
 		return true
 	}
 	return false
+}
+
+// StorageKey returns the path element a store read addresses v by: a string
+// itself, a number the string of the same text. Only strings and numbers
+// address a path element; ok is false for anything else.
+func StorageKey(v Value) (string, bool) {
+	switch k := v.(type) {
+	case String:
+		return string(k), true
+	case Number:
+		return k.String(), true
+	}
+	return "", false
 }
 
 // Not is both a Term and a Node
@@ -1060,7 +1075,7 @@ func TemplateStringTerm(multiLine bool, parts ...Node) *Term {
 	return &Term{Value: &TemplateString{MultiLine: multiLine, Parts: parts}}
 }
 
-// EscapeTemplateStringStringPart escapes unescaped left curly braces in s - i.e "{" becomes "\{".
+// EscapeTemplateStringStringPart escapes all left curly braces in s - i.e "{" becomes "\{".
 // The internal representation of string terms within a template string does **NOT**
 // treat '{' as special, but expects code dealing with template strings to escape them when
 // required, such as when serializing the complete template string. Code that programmatically
@@ -1073,40 +1088,23 @@ func TemplateStringTerm(multiLine bool, parts ...Node) *Term {
 // // NOTE(anders): I would love to come up with a better name for this component than
 // // "TemplateStringStringPart"..
 func EscapeTemplateStringStringPart(s string) string {
-	numUnescaped := countUnescapedLeftCurly(s)
-	if numUnescaped == 0 {
+	numLeftCurly := strings.Count(s, "{")
+	if numLeftCurly == 0 {
 		return s
 	}
 
-	return util.ByteSliceToString(AppendEscapedTemplateStringStringPart(make([]byte, 0, len(s)+numUnescaped), s))
+	return util.ByteSliceToString(AppendEscapedTemplateStringStringPart(make([]byte, 0, len(s)+numLeftCurly), s))
 }
 
 func AppendEscapedTemplateStringStringPart(buf []byte, s string) []byte {
-	if s[0] == '{' {
-		buf = append(buf, '\\', s[0])
-	} else {
-		buf = append(buf, s[0])
-	}
-
-	for i := 1; i < len(s); i++ {
-		if s[i] == '{' && s[i-1] != '\\' {
-			buf = append(buf, '\\', s[i])
-		} else {
-			buf = append(buf, s[i])
+	for i := range len(s) {
+		if s[i] == '{' {
+			buf = append(buf, '\\')
 		}
+		buf = append(buf, s[i])
 	}
 
 	return buf
-}
-
-func countUnescapedLeftCurly(s string) (n int) {
-	// Note(anders): while not the functions I'd intuitively reach for to solve this,
-	// they are hands down the fastest option here, as they're done in assembly, which
-	// performs about an order of magnitude better than a manual loop in Go.
-	if n = strings.Count(s, "{"); n > 0 {
-		n -= strings.Count(s, `\{`)
-	}
-	return n
 }
 
 // Var represents a variable as defined by the language.
@@ -1793,6 +1791,12 @@ func newset(n int) *set {
 	}
 }
 
+// internedEmptySet is the shared empty set handed out by set operations that
+// produce an empty result. We keep it as a concrete *set type so that mutation
+// guards can do a direct pointer compare, without having to do interface
+// unboxing first.
+var internedEmptySet = newset(0)
+
 // SetTerm returns a new Term representing a set containing terms t.
 func SetTerm(t ...*Term) *Term {
 	return &Term{Value: NewSet(t...)}
@@ -1881,8 +1885,8 @@ func (s *set) Find(path Ref) (Value, error) {
 }
 
 // Diff returns elements in s that are not in other.
-// A returned empty set will be an interned representation that
-// should not be modified without copying.
+// A returned empty set may be the shared interned empty set. Callers that need
+// to mutate the result must copy it first, since mutating the singleton panics.
 func (s *set) Diff(other Set) Set {
 	if s.Compare(other) == 0 {
 		return InternedEmptySetValue.(Set)
@@ -1937,6 +1941,12 @@ func (s *set) Union(other Set) Set {
 
 // Add updates s to include t.
 func (s *set) Add(t *Term) {
+	// Add is the only entry point that mutates an already-built set, so we
+	// guard it here rather than in insert. Mutating the shared interned empty
+	// set would corrupt a value shared across evaluations, so we reject it.
+	if s == internedEmptySet {
+		panic("ast: attempt to mutate the shared interned set")
+	}
 	s.insert(t, true)
 }
 
@@ -2007,6 +2017,9 @@ func (s *set) Slice() []*Term {
 
 // NOTE(philipc): We assume a many-readers, single-writer model here.
 // This method should NOT be used concurrently, or else we risk data races.
+// insert adds x to s. It runs on the hot set-construction path and does not
+// guard against mutating the shared interned empty set. Callers that extend a
+// set which may be shared must go through Add, which enforces that invariant.
 func (s *set) insert(x *Term, resetSortGuard bool) {
 	hash := x.Hash()
 	insertHash := hash
@@ -2161,8 +2174,12 @@ func (lob *lazyObj) Compare(other Value) int {
 	return lob.force().Compare(other)
 }
 
+// Copy returns an AST object independent of lob, without forcing lob.
 func (lob *lazyObj) Copy() Object {
-	return lob
+	if lob.strict != nil {
+		return lob.strict.Copy()
+	}
+	return MustInterfaceToValue(lob.native).(Object)
 }
 
 func (lob *lazyObj) Diff(other Object) Object {
@@ -2763,12 +2780,14 @@ func (obj *object) insert(k, v *Term, resetSortGuard bool) {
 				obj.ground++
 			}
 
-			// Update hash based on the new value
+			// Update hash based on the new value, counting every entry that
+			// shares a key hash, not only the first.
 			curr.value = v
-			obj.elems[hash] = curr
 			obj.hash = 0
 			for ehash, elem := range obj.elems {
-				obj.hash += ehash + elem.value.Hash()
+				for ; elem != nil; elem = elem.next {
+					obj.hash += ehash + elem.value.Hash()
+				}
 			}
 
 			return
@@ -2857,6 +2876,8 @@ func filterObject(o Value, filter Value) (Value, error) {
 			return nil
 		})
 		return values, err
+	case *lazyObj:
+		return v.Filter(filteredObj)
 	default:
 		return nil, fmt.Errorf("invalid object value type %q", v)
 	}

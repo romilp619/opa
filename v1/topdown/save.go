@@ -135,6 +135,31 @@ func (ss *saveSet) Covers(path ast.Ref) bool {
 	return false
 }
 
+// Below reports whether an unknown sits strictly below path, whose vars are
+// resolved through b: with input.x.a unknown, input.x is partially unknown.
+func (ss *saveSet) Below(path ast.Ref, b *bindings) bool {
+	if ss == nil {
+		return false
+	}
+	for el := ss.l.Back(); el != nil; el = el.Prev() {
+		for _, ref := range el.Value.(*saveSetElem).refs {
+			if len(ref) > len(path) && refHasPluggedPrefix(ref, path, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func refHasPluggedPrefix(ref, prefix ast.Ref, b *bindings) bool {
+	for i := range prefix {
+		if !ref[i].Equal(b.Plug(prefix[i])) {
+			return false
+		}
+	}
+	return true
+}
+
 // Keys returns the ground keys unknowns contribute directly below prefix. With
 // input.x unknown and input = {"y": 2}, iterating input[k] must still produce a
 // branch for k = "x". A non-ground prefix matches no unknown, hence no keys.
@@ -361,6 +386,58 @@ func (e saveStackElem) Plug(caller *bindings) *ast.Expr {
 // soon as each one finishes.
 type saveSupport struct {
 	modules map[string]*ast.Module
+	mocks   []mockNamespace
+}
+
+type mockNamespace struct {
+	ctx mockContext
+	id  int
+}
+
+// mockContext is the set of mocks in effect when a support rule is generated.
+type mockContext struct {
+	funcs map[string]*ast.Term
+	data  *ast.Term
+	input *ast.Term
+}
+
+func (c mockContext) equal(o mockContext) bool {
+	if len(c.funcs) != len(o.funcs) || (c.data == nil) != (o.data == nil) || (c.input == nil) != (o.input == nil) {
+		return false
+	}
+	for k, v := range c.funcs {
+		if ov, ok := o.funcs[k]; !ok || v.Value.Compare(ov.Value) != 0 {
+			return false
+		}
+	}
+	if c.input != nil && c.input.Value.Compare(o.input.Value) != 0 {
+		return false
+	}
+	return c.data == o.data || c.data == nil || c.data.Value.Compare(o.data.Value) == 0
+}
+
+func (s *saveSupport) mockID(c mockContext, taken func(int) bool) int {
+	for _, m := range s.mocks {
+		if m.ctx.equal(c) {
+			return m.id
+		}
+	}
+	id := s.nextMockID(taken)
+	s.mocks = append(s.mocks, mockNamespace{ctx: c, id: id})
+	return id
+}
+
+// nextMockID skips numbers that have rules already: opa build -O compiles each
+// entrypoint with the earlier ones' output, and each run counts from 1.
+func (s *saveSupport) nextMockID(taken func(int) bool) int {
+	id := 1
+	if n := len(s.mocks); n > 0 {
+		id = s.mocks[n-1].id + 1
+	}
+	for taken(id) {
+		id++
+	}
+	return id
 }
 
 func newSaveSupport() *saveSupport {
@@ -442,7 +519,7 @@ func splitPackageAndRule(path ast.Ref) (ast.Ref, ast.Ref) {
 // being saved. This check allows the evaluator to evaluate statements
 // completely during partial evaluation as long as they do not depend on any
 // kind of unknown value or statements that would generate saves.
-func saveRequired(compilerTree *ast.TreeNode, extStack *externalTreeStack, ic *inliningControl, icIgnoreInternal bool, ss *saveSet, b *bindings, x any, rec bool) bool {
+func saveRequired(compiler *ast.Compiler, extStack *externalTreeStack, ic *inliningControl, icIgnoreInternal bool, ss *saveSet, b *bindings, x any, rec bool) bool {
 
 	var found bool
 
@@ -479,9 +556,12 @@ func saveRequired(compilerTree *ast.TreeNode, extStack *externalTreeStack, ic *i
 					if !rec {
 						lookup = plugRefForRuleLookup(v, b)
 					}
-					found = anyRuleDynamic(compilerTree, extStack, lookup, ast.RulesOptions{IncludeHiddenModules: false},
+					found = anyRuleDynamic(compiler.RuleTree, extStack, lookup, ast.RulesOptions{IncludeHiddenModules: false},
 						func(rule *ast.Rule) bool {
-							return saveRequired(compilerTree, extStack, ic, icIgnoreInternal, ss, b, rule, true)
+							if set := compiler.LazyRuleSetOf(rule); set != nil {
+								return lazySaveRequired(compiler, extStack, ic, icIgnoreInternal, ss, b, set)
+							}
+							return saveRequired(compiler, extStack, ic, icIgnoreInternal, ss, b, rule, true)
 						})
 				}
 			}
@@ -492,6 +572,19 @@ func saveRequired(compilerTree *ast.TreeNode, extStack *externalTreeStack, ic *i
 	vis.Walk(x)
 
 	return found
+}
+
+// lazySaveRequired is saveRequired for the rules of a lazy rule set, which have
+// to be read to tell: one at a time, stopping at the first that requires saves,
+// as for the rules of the rule tree.
+func lazySaveRequired(compiler *ast.Compiler, extStack *externalTreeStack, ic *inliningControl, icIgnoreInternal bool, ss *saveSet, b *bindings, set *ast.LazyRuleSet) bool {
+	for i := range set.Rules.Len() {
+		rule, err := set.Rules.IndexRule(i)
+		if err != nil || saveRequired(compiler, extStack, ic, icIgnoreInternal, ss, b, rule, true) {
+			return true
+		}
+	}
+	return false
 }
 
 // plugRefForRuleLookup replaces variables in ref that are bound to a scalar with

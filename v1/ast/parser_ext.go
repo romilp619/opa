@@ -462,7 +462,7 @@ func ParseImports(input string) ([]*Import, error) {
 		if imp, ok := stmt.(*Import); ok {
 			result = append(result, imp)
 		} else {
-			return nil, fmt.Errorf("expected import but got %T", stmt)
+			return nil, fmt.Errorf("expected import but got %s", TypeName(stmt))
 		}
 	}
 	return result, nil
@@ -495,6 +495,53 @@ func ParseModuleWithOpts(filename, input string, popts ParserOptions) (*Module, 
 		dropLocations(mod)
 	}
 	return mod, err
+}
+
+// dropRuleLocations drops the locations of the terms of a rule chain parsed,
+// which dropLocations drops at module end: per chain, a module's parse holds a
+// chain's locations, not all parsed so far. The rules' and heads' locations
+// stay: source keys and annotation attachment need them.
+func dropRuleLocations(rules []*Rule) {
+	vis := NewGenericVisitor(func(x any) bool {
+		switch x := x.(type) {
+		case *Expr:
+			x.Location = nil
+		case *With:
+			x.Location = nil
+		case *Term:
+			x.Location = nil
+		case *SomeDecl:
+			x.Location = nil
+		case *Every:
+			x.Location = nil
+		case *Not:
+			x.Location = nil
+		case *LogicalAnd:
+			x.Location = nil
+		case *LogicalOr:
+			x.Location = nil
+		}
+		return false
+	})
+	for _, r := range rules {
+		for ; r != nil; r = r.Else {
+			for _, t := range r.Head.Reference {
+				vis.Walk(t)
+			}
+			for _, t := range r.Head.Args {
+				vis.Walk(t)
+			}
+			if r.Head.Key != nil {
+				vis.Walk(r.Head.Key)
+			}
+			if r.Head.Value != nil {
+				vis.Walk(r.Head.Value)
+			}
+			for _, e := range r.Body {
+				vis.Walk(e)
+			}
+		}
+	}
 }
 
 func dropLocations(mod *Module) {
@@ -601,7 +648,7 @@ func ParseBodyWithOpts(input string, popts ParserOptions) (Body, error) {
 		case *Comment:
 			// skip
 		default:
-			return nil, fmt.Errorf("expected body but got %T", stmt)
+			return nil, fmt.Errorf("expected body but got %s", TypeName(stmt))
 		}
 	}
 
@@ -644,7 +691,7 @@ func ParsePackage(input string) (*Package, error) {
 	}
 	pkg, ok := stmt.(*Package)
 	if !ok {
-		return nil, fmt.Errorf("expected package but got %T", stmt)
+		return nil, fmt.Errorf("expected package but got %s", TypeName(stmt))
 	}
 	return pkg, nil
 }
@@ -687,11 +734,11 @@ func ParseRuleWithOpts(input string, opts ParserOptions) (*Rule, error) {
 		return nil, err
 	}
 	if len(stmts) != 1 {
-		return nil, fmt.Errorf("expected exactly one statement (rule), got %v = %T, %T", stmts, stmts[0], stmts[1])
+		return nil, fmt.Errorf("expected exactly one statement (rule), got %v = %s, %s", stmts, TypeName(stmts[0]), TypeName(stmts[1]))
 	}
 	rule, ok := stmts[0].(*Rule)
 	if !ok {
-		return nil, fmt.Errorf("expected rule but got %T", stmts[0])
+		return nil, fmt.Errorf("expected rule but got %s", TypeName(stmts[0]))
 	}
 	return rule, nil
 }

@@ -44,7 +44,10 @@ type partialEvalTestCase struct {
 
 func TestTopDownPartialEval(t *testing.T) {
 	t.Parallel()
+	runPartialEvalTests(t, partialEvalTestCases())
+}
 
+func partialEvalTestCases() []partialEvalTestCase {
 	var domain, unrolled []string
 	for i := 1; i <= everyUnrollLimit+1; i++ {
 		domain = append(domain, strconv.Itoa(i))
@@ -56,7 +59,7 @@ func TestTopDownPartialEval(t *testing.T) {
 	nested := "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]"
 	everyKept := "every __local0__1, __local1__1 in [" + strings.Join(domain, ", ") + "] { __local4__1 = input; __local1__1 > __local4__1 }"
 
-	tests := []partialEvalTestCase{
+	return []partialEvalTestCase{
 		{
 			note:        "empty",
 			query:       "true = true",
@@ -1335,6 +1338,135 @@ func TestTopDownPartialEval(t *testing.T) {
 			wantQueries: []string{`a = true`},
 		},
 		{
+			note:     "with+function: support rule specialized to the mock is namespaced",
+			query:    "data.test.p = a",
+			unknowns: []string{"input"},
+			modules: []string{
+				`package test
+				f(x) := x * 2
+				p if { q with f as 1 }
+				q if { input.n > 3; f(input.n) < 20 }`,
+			},
+			skipPartialNamespace: true,
+			wantQueries:          []string{`data.partial.__mocks1__.test.q; a = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { input.n > 3 }`,
+			},
+		},
+		{
+			note:            "with+function: unmocked caller does not share the mock's support rule",
+			query:           "data.test.p = a; data.test.r = b",
+			unknowns:        []string{"input"},
+			disableInlining: []string{"data.test.q"},
+			modules: []string{
+				`package test
+				f(x) := x * 2
+				p if { q with f as 1 }
+				r if { q }
+				q if { input.n > 3; f(input.n) < 20 }`,
+			},
+			wantQueries: []string{`data.partial.__mocks1__.test.q; data.partial.test.q; a = true; b = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { input.n > 3 }`,
+				`package partial.test
+
+				q if { input.n > 3; input.n * 2 < 20 }`,
+			},
+		},
+		{
+			note:            "with+function: each set of mocks gets its own namespace, equal mocks share one",
+			query:           "data.test.p = a; data.test.s = b; data.test.t = c",
+			unknowns:        []string{"input"},
+			disableInlining: []string{"data.test.q"},
+			modules: []string{
+				`package test
+				f(x) := x * 2
+				p if { q with f as 1 }
+				s if { q with f as 100 }
+				t if { q with f as 1 }
+				q if { input.n > 3; f(input.n) < input.m }`,
+			},
+			wantQueries: []string{`data.partial.__mocks1__.test.q; data.partial.__mocks2__.test.q; data.partial.__mocks1__.test.q; a = true; b = true; c = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { input.n > 3; 1 < input.m }`,
+				`package partial.__mocks2__.test
+
+				q if { input.n > 3; 100 < input.m }`,
+			},
+		},
+		{
+			note:            "with+data: unmocked caller does not share the mock's support rule",
+			query:           "data.test.p = a; data.test.r = b",
+			unknowns:        []string{"input"},
+			disableInlining: []string{"data.test.q"},
+			data:            `{"test": {"x": 10}}`,
+			modules: []string{
+				`package test
+				p if { q with data.test.x as 1 }
+				r if { q }
+				q if { input.n > data.test.x }`,
+			},
+			wantQueries: []string{`data.partial.__mocks1__.test.q = x_term_1_01 with data.test.x as 1; x_term_1_01 with data.test.x as 1; data.partial.test.q; a = true; b = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { input.n > 1 }`,
+				`package partial.test
+
+				q if { input.n > 10 }`,
+			},
+		},
+		{
+			note:            "with+input: unmocked caller does not share the mock's support rule",
+			query:           "data.test.p = a; data.test.r = b",
+			unknowns:        []string{"input.y"},
+			disableInlining: []string{"data.test.q"},
+			input:           `{"x": 10}`,
+			modules: []string{
+				`package test
+				p if { q with input.x as 1 }
+				r if { q }
+				q if { input.x == input.y }`,
+			},
+			wantQueries: []string{`data.partial.__mocks1__.test.q = x_term_1_01 with input.x as 1; x_term_1_01 with input.x as 1; data.partial.test.q; a = true; b = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { 1 = input.y }`,
+				`package partial.test
+
+				q if { 10 = input.y }`,
+			},
+		},
+		{
+			note:            "with+input: whole input mock, unmocked caller does not share the mock's support rule",
+			query:           "data.test.p = a; data.test.r = b",
+			unknowns:        []string{"input.y"},
+			disableInlining: []string{"data.test.q"},
+			input:           `{"x": 10}`,
+			modules: []string{
+				`package test
+				p if { q with input as {"x": 1} }
+				r if { q }
+				q if { input.x == input.y }`,
+			},
+			wantQueries: []string{`data.partial.__mocks1__.test.q = x_term_1_01 with input as {"x": 1}; x_term_1_01 with input as {"x": 1}; data.partial.test.q; a = true; b = true`},
+			wantSupport: []string{
+				`package partial.__mocks1__.test
+
+				q if { 1 = input.y }`,
+				`package partial.test
+
+				q if { 10 = input.y }`,
+			},
+		},
+		{
 			note:  "with+builtin: unknowns in replacement function",
 			query: "data.test.p = a",
 			modules: []string{
@@ -1389,16 +1521,19 @@ func TestTopDownPartialEval(t *testing.T) {
 				}`,
 			},
 			wantQueries: []string{`
-				data.partial.test.q
+				data.partial.__mocks1__.test.q
 				a = true
 			`},
-			wantSupport: []string{`package partial.test
+			wantSupport: []string{
+				`package partial.__mocks1__.test
 
 				q if {
 					data.partial.test.mock_concat(["foo"], input, ["foo", "bar"])
-				}
-				mock_concat(__local0__3, __local1__3) = ["foo", "bar"]
-			`},
+				}`,
+				`package partial.test
+
+				mock_concat(__local0__3, __local1__3) = ["foo", "bar"]`,
+			},
 		},
 		{
 			note:  "with+function: unknowns in replaced function's args",
@@ -1415,16 +1550,19 @@ func TestTopDownPartialEval(t *testing.T) {
 				}`,
 			},
 			wantQueries: []string{`
-				data.partial.test.q
+				data.partial.__mocks1__.test.q
 				a = true
 			`},
-			wantSupport: []string{`package partial.test
+			wantSupport: []string{
+				`package partial.__mocks1__.test
 
 				q if {
 					data.partial.test.mock_concat("/", input, "foo,bar")
-				}
-				mock_concat(__local2__3, __local3__3) = "foo,bar"
-			`},
+				}`,
+				`package partial.test
+
+				mock_concat(__local2__3, __local3__3) = "foo,bar"`,
+			},
 		},
 		{
 			note:  "with+builtin: unknowns in replacement function's bodies",
@@ -1439,14 +1577,17 @@ func TestTopDownPartialEval(t *testing.T) {
 				q if { x := array.concat(["foo"], input) }`,
 			},
 			wantQueries: []string{`
-				data.partial.test.q
+				data.partial.__mocks1__.test.q
 				a = true
 			`},
-			wantSupport: []string{`package partial.test
+			wantSupport: []string{
+				`package partial.__mocks1__.test
 
-			q if { __local6__2 = input; data.partial.test.mock_concat(["foo"], __local6__2, __local5__2); __local4__2 = __local5__2 }
-			mock_concat(__local0__3, __local1__3) = ["foo", "bar"] if { input.foo = x_term_3_03; x_term_3_03 }
-			mock_concat(__local2__4, __local3__4) = ["bar", "baz"] if { input.bar = x_term_4_04; x_term_4_04 }`,
+				q if { __local6__2 = input; data.partial.test.mock_concat(["foo"], __local6__2, __local5__2); __local4__2 = __local5__2 }`,
+				`package partial.test
+
+				mock_concat(__local0__3, __local1__3) = ["foo", "bar"] if { input.foo = x_term_3_03; x_term_3_03 }
+				mock_concat(__local2__4, __local3__4) = ["bar", "baz"] if { input.bar = x_term_4_04; x_term_4_04 }`,
 			},
 		},
 		{
@@ -1462,14 +1603,17 @@ func TestTopDownPartialEval(t *testing.T) {
 				q if { x := my_concat(",", input) }`,
 			},
 			wantQueries: []string{`
-				data.partial.test.q
+				data.partial.__mocks1__.test.q
 				a = true
 			`},
-			wantSupport: []string{`package partial.test
+			wantSupport: []string{
+				`package partial.__mocks1__.test
 
-			q if { __local9__2 = input; data.partial.test.mock_concat(",", __local9__2, __local8__2); __local6__2 = __local8__2 }
-			mock_concat(__local2__3, __local3__3) = "foo,bar" if { input.foo = x_term_3_03; x_term_3_03 }
-			mock_concat(__local4__4, __local5__4) = "bar,baz" if { input.bar = x_term_4_04; x_term_4_04 }`,
+				q if { __local9__2 = input; data.partial.test.mock_concat(",", __local9__2, __local8__2); __local6__2 = __local8__2 }`,
+				`package partial.test
+
+				mock_concat(__local2__3, __local3__3) = "foo,bar" if { input.foo = x_term_3_03; x_term_3_03 }
+				mock_concat(__local4__4, __local5__4) = "bar,baz" if { input.bar = x_term_4_04; x_term_4_04 }`,
 			},
 		},
 		{
@@ -5110,9 +5254,58 @@ q if { input.x = 7 }`},
 				`,
 			},
 		},
-	}
+		{
+			note:     "unknown sub-path: enumerated array element with an unknown field",
+			query:    `data.test.p = true`,
+			input:    `{"rs": [{"name": null}, {"name": "b"}]}`,
+			unknowns: []string{`input.rs[0].name`},
+			modules: []string{
+				`package test
 
-	runPartialEvalTests(t, tests)
+				p if {
+				  some r in input.rs
+				  r.name == "a"
+				}
+				`,
+			},
+			wantQueries: []string{`input.rs[0].name = "a"`},
+		},
+		{
+			note:     "unknown sub-path: enumerated object value with an unknown field, negated",
+			query:    `data.test.p = true`,
+			input:    `{"rs": {"x": {"name": null}, "y": {"name": "b"}}}`,
+			unknowns: []string{`input.rs.x.name`},
+			modules: []string{
+				`package test
+
+				has_a if {
+				  some r in input.rs
+				  r.name == "a"
+				}
+
+				p if not has_a
+				`,
+			},
+			wantQueries: []string{`not input.rs.x.name = "a"`},
+		},
+		{
+			// The sibling element holds no unknown: its concrete value is used.
+			note:     "unknown sub-path: enumerated element without an unknown is unified",
+			query:    `data.test.p = true`,
+			input:    `{"rs": [{"name": null}, {"name": "b"}]}`,
+			unknowns: []string{`input.rs[0].name`},
+			modules: []string{
+				`package test
+
+				p if {
+				  some r in input.rs
+				  r.name == "b"
+				}
+				`,
+			},
+			wantQueries: []string{``, `input.rs[0].name = "b"`},
+		},
+	}
 }
 
 // TestTopDownPartialEvalLoopback holds the cases that need a loopback listener,
@@ -5154,6 +5347,12 @@ func TestTopDownPartialEvalLoopback(t *testing.T) {
 
 func runPartialEvalTests(t *testing.T, tests []partialEvalTestCase) {
 	t.Helper()
+	runPartialEvalTestsWith(t, tests, nil)
+}
+
+// runPartialEvalTestsWith compiles the test cases' modules with compile, if set.
+func runPartialEvalTestsWith(t *testing.T, tests []partialEvalTestCase, compile func(*testing.T, map[string]*ast.Module, ast.ParserOptions) *ast.Compiler) {
+	t.Helper()
 
 	ctx := t.Context()
 
@@ -5172,6 +5371,7 @@ func runPartialEvalTests(t *testing.T, tests []partialEvalTestCase) {
 			data:          tc.data,
 			input:         tc.input,
 			parserOptions: popts,
+			compile:       compile,
 		}
 
 		prepareTest(ctx, t, params, func(ctx context.Context, t *testing.T, f fixture) {
@@ -5348,12 +5548,14 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					count([1,2,3]) = input.x
 				}
 			`},
-			wantQueries: []string{"not data.partial.test.q with input.x as 1"},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{"not data.partial.__mocks1__.test.q with input.x as 1"},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { 100 = input.x }
-			`},
+				`,
+			},
 		},
 		{
 			note:  "with+function+negation: when replacement has no unknowns (args, defs), save negated expr without replacement",
@@ -5370,12 +5572,14 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					my_count([1,2,3]) = input.x
 				}
 			`},
-			wantQueries: []string{"not data.partial.test.q with input.x as 1"},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{"not data.partial.__mocks1__.test.q with input.x as 1"},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { 100 = input.x }
-			`},
+				`,
+			},
 		},
 		{
 			note:  "with+builtin+negation: when replacement args have unknowns, save negated expr with replacement",
@@ -5392,13 +5596,19 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					count(input.y) = input.x # unknown arg for mocked func
 				}
 			`},
-			wantQueries: []string{"not data.partial.test.q with input.x as 1"},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{"not data.partial.__mocks1__.test.q with input.x as 1"},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { data.partial.test.mock_count(input.y, __local1__3); __local1__3 = input.x }
+				`,
+				`
+				package partial.test
+
 				mock_count(__local0__4) = 100
-			`},
+				`,
+			},
 		},
 		{
 			note:  "with+function+negation: when replacement args have unknowns, save negated expr with replacement",
@@ -5415,13 +5625,19 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					my_count(input.y) = input.x # unknown arg for mocked func
 				}
 			`},
-			wantQueries: []string{`not data.partial.test.q with input.x as 1`},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{`not data.partial.__mocks1__.test.q with input.x as 1`},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { data.partial.test.mock_count(input.y, __local3__3); __local3__3 = input.x }
+				`,
+				`
+				package partial.test
+
 				mock_count(__local1__4) = 100
-			`},
+				`,
+			},
 		},
 		{
 			note:  "with+builtin+negation: when replacement defs have unknowns, save negated expr with replacement",
@@ -5439,14 +5655,20 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					count([1]) = input.x # unknown arg for mocked func
 				}
 			`},
-			wantQueries: []string{"not data.partial.test.q with input.x as 1"},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{"not data.partial.__mocks1__.test.q with input.x as 1"},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { data.partial.test.mock_count([1], __local2__3); __local2__3 = input.x }
+				`,
+				`
+				package partial.test
+
 				mock_count(__local0__4) = 100 if { input.y = x_term_4_04; x_term_4_04 }
 				mock_count(__local1__5) = 101 if { input.z = x_term_5_05; x_term_5_05 }
-			`},
+				`,
+			},
 		},
 		{
 			note:  "with+function+negation: when replacement defs have unknowns, save negated expr with replacement",
@@ -5464,14 +5686,20 @@ func TestTopDownPartialEvalNegation(t *testing.T) {
 					my_count([1]) = input.x # unknown arg for mocked func
 				}
 			`},
-			wantQueries: []string{"not data.partial.test.q with input.x as 1"},
-			wantSupport: []string{`
-				package partial.test
+			wantQueries: []string{"not data.partial.__mocks1__.test.q with input.x as 1"},
+			wantSupport: []string{
+				`
+				package partial.__mocks1__.test
 
 				q if { data.partial.test.mock_count([1], __local4__3); __local4__3 = input.x }
+				`,
+				`
+				package partial.test
+
 				mock_count(__local1__4) = 100 if { input.y = x_term_4_04; x_term_4_04 }
 				mock_count(__local2__5) = 101 if { input.z = x_term_5_05; x_term_5_05 }
-			`},
+				`,
+			},
 		},
 
 		{
@@ -7548,6 +7776,7 @@ type fixtureParams struct {
 	query         string
 	input         string
 	parserOptions ast.ParserOptions
+	compile       func(*testing.T, map[string]*ast.Module, ast.ParserOptions) *ast.Compiler
 }
 
 type fixture struct {
@@ -7587,7 +7816,9 @@ func prepareTest(ctx context.Context, t *testing.T, params fixtureParams, f func
 				modules[strconv.Itoa(j)] = ast.MustParseModuleWithOpts(module, opts)
 			}
 
-			if compiler.Compile(modules); compiler.Failed() {
+			if params.compile != nil {
+				compiler = params.compile(t, modules, opts)
+			} else if compiler.Compile(modules); compiler.Failed() {
 				t.Fatal(compiler.Errors)
 			}
 

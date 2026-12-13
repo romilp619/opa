@@ -5,6 +5,12 @@ project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+### Behavior change: `json.match_schema` and `json.verify_schema` refuse `file://` `$ref`s ([#9000](https://github.com/open-policy-agent/opa/issues/9000))
+
+A schema passed to either built-in, including one taken from input, is no longer allowed to read a local file through a `file://` `$ref`. Remote `$ref`s are unchanged and still follow `allow_net`.
+
+To restore the previous behavior, set `allow_filesystem` to `true` in the capabilities file passed with `--capabilities` (`opa eval`, `opa test`, or `opa run`). Schemas resolved while type checking a policy may still refer to local files.
+
 ### Behavior change: the inter-query cache size includes keys and deserialized values ([#5385](https://github.com/open-policy-agent/opa/issues/5385))
 
 `caching.inter_query_builtin_cache.max_size_bytes` only counted serialized values. Cache keys were left out,
@@ -50,6 +56,77 @@ defined: 10,000 such rules build in 4-5 ms instead of 280-413 ms. Lookups that t
 See [How a lookup works](https://www.openpolicyagent.org/docs/policy-performance#how-a-lookup-works).
 
 Authored by @srenatus
+
+## 1.23.2
+
+This release addresses a security issue in OPA, and is otherwise the same code as v1.23.1.
+
+### Security Fix: A policy could mutate the shared interned empty set and change unrelated decisions ([GHSA-3286-9922-cjp3](https://github.com/open-policy-agent/opa/security/advisories/GHSA-3286-9922-cjp3))
+
+A loaded policy with a particular mix of rule shapes could make OPA mutate an interned, shared set value in-place during
+evaluation instead of copying it. When the mutated set is the process-wide *interned empty set* that set
+operations return for an empty result, the change persists for the life of the process and affects every
+later evaluation that produces an empty set this way, in any policy, including OPA's own `system.authz`
+policy. A single evaluation of the affected policy can therefore change the result of later, unrelated
+decisions.
+
+The triggering shape is a set-valued single-value rule and a multi-value (`contains`) rule writing to the
+**same** reference, for example:
+
+```rego
+package authz
+
+roles[u].granted := {"viewer"} if some u in data.users   # single-value rule, value is a set
+roles.alice.granted contains "admin" if input.breakglass  # contains rule at the same ref
+```
+
+When the single-value rule's set comes from a set operation on disjoint or empty operands (`a & b`, `a - a`,
+`intersection(...)`), that value is the shared interned empty set. In the example, the `contains` rule extends
+the set in-place, so every later empty-set-via-operation anywhere in the process will see the injected element. An
+authorization policy that tests such a set for emptiness (`count(roles & admin_roles) > 0`) or membership
+could be flipped by one evaluation of an unrelated policy.
+
+OPA now copies a borrowed set before a `contains` rule extends it, and the shared empty set returned by set
+operations can no longer be mutated in place, so one policy's evaluation can no longer alter another policy's evaluation.
+
+**Affected:**
+
+- OPA as a server, Go library, SDK, or `opa eval`, loading a policy with a set-valued single-value rule and a
+  `contains` rule at the same reference, where the stored set is shared (an empty set returned by a set
+  operation, or a set literal shared across rule enumerations). Released versions `>= 0.56.0` through `1.23.1`.
+  The process-wide leak via the interned empty set applies from `1.5.0`. Fixed in `1.23.2`.
+- Impact is greatest for an authorization or admission policy whose decision tests an empty-set-via-operation
+  for emptiness, `count(...) > 0`, or membership.
+
+**Not affected:**
+
+- Policies without a set-valued single-value rule and a `contains` rule at the same reference.
+- The Wasm target, which builds sets before iterating them.
+- The Rego IR runtimes, which are unaffected for similar reasons to the Wasm target (a different interpreter
+  architecture).
+
+**Workaround:** on affected versions, do not define a set-valued single-value rule and a `contains` rule at
+the same reference. Where a policy extends a set produced by a set operation, build a fresh set instead (for
+example `{x | some x in ...}` or a union into a new set) so no shared value is mutated.
+
+For more details, see the [Security Advisory](https://github.com/open-policy-agent/opa/security/advisories/GHSA-3286-9922-cjp3).
+
+Reported by @oz9un, authored by @philipaconrad.
+
+## 1.23.1
+
+This release builds the OPA binary artifacts with the latest version of
+Go (v1.27.5), and bumps the github.com/klauspost/compress dependency to
+v1.20.5.
+
+See: https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI
+
+It is otherwise the same code as v1.23.0.
+
+### Miscellaneous
+
+- Dependency updates; notably:
+  - build(deps): Bump github.com/klauspost/compress from 1.20.4 to 1.20.5
 
 ## 1.23.0
 
@@ -328,6 +405,18 @@ Authored by @charlieegan3
   - build(deps): Bump google.golang.org/grpc from 1.84.0 to 1.85.0
   - build(deps): Bump gopkg.in/ini.v1 from 1.67.3 to 1.68.0
   - build(deps): Bump oras.land/oras-go/v2 from 2.6.2 to 2.7.0
+
+### Compiled rule sets in bundles
+
+When a bundle's manifest sets `"compiled": true` (experimental), `opa build` adds the bundle's large rule sets to it,
+compiled, in a file `compiled_rules.bin`. When the bundle plugin activates the bundle, OPA keeps these rules out of memory: it
+builds their rule index from the file, and reads a rule from it only when an index lookup returns that rule. For
+bundles of many rules, that takes most of the memory the compiled policies hold, and most of the time
+activation takes, off OPA; queries over rules the rule index can narrow are about as fast as before. OPA uses the
+file only if it was built by the same or an older OPA version, and compiles the policies as usual otherwise. See
+[Compiled Rule Sets](https://www.openpolicyagent.org/docs/management-bundles#compiled-rule-sets).
+
+Authored by @srenatus
 
 ## 1.22.4
 

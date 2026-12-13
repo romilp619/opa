@@ -782,7 +782,11 @@ func (w *writer) writeRule(rule *ast.Rule, isElse bool, comments []*ast.Comment)
 	// `foo = {"a": "b"} { true }` in the AST. We want to preserve that notation
 	// in the formatted code instead of expanding the bodies into rules, so we
 	// pretend that the rule has no body in this case.
-	isExpandedConst := rule.Body.Equal(expandedConst) && rule.Else == nil
+	//
+	// Rules with dynamic ref-heads and generated true values (e.g. `p[x] if true`)
+	// are not lone constants; stripping their body produces invalid Rego syntax.
+	isExpandedConst := rule.Body.Equal(expandedConst) && rule.Else == nil &&
+		!(rule.Head.Key != nil && rule.Head.Value != nil && rule.Head.Location == rule.Head.Value.Location)
 	w.writeCommentOnFinalLine = isExpandedConst
 
 	var err error
@@ -1679,7 +1683,7 @@ func (w *writer) writeFunctionCall(expr *ast.Expr, comments []*ast.Comment) ([]*
 	var err error
 	switch numCallArgs {
 	case numDeclArgs: // Print infix where result is unassigned (e.g., x != y)
-		writeOperand := w.writeRelationOperand
+		writeOperand := w.infixOperandWriter(bi)
 		if operator == ast.Assign.Name {
 			writeOperand = w.writeTerm
 		}
@@ -1700,12 +1704,13 @@ func (w *writer) writeFunctionCall(expr *ast.Expr, comments []*ast.Comment) ([]*
 			return nil, err
 		}
 		w.write(" " + ast.Equality.Infix + " ")
-		comments, err = w.writeRelationOperand(terms[1], comments)
+		writeOperand := w.infixOperandWriter(bi)
+		comments, err = writeOperand(terms[1], comments)
 		if err != nil {
 			return nil, err
 		}
 		w.write(" " + bi.Infix + " ")
-		comments, err = w.writeRelationOperand(terms[2], comments)
+		comments, err = writeOperand(terms[2], comments)
 		if err != nil {
 			return nil, err
 		}
@@ -1785,14 +1790,36 @@ func (w *writer) writeTerm(term *ast.Term, comments []*ast.Comment) ([]*ast.Comm
 // precedence than relations, so either kind of operand needs parentheses.
 func (w *writer) writeRelationOperand(term *ast.Term, comments []*ast.Comment) ([]*ast.Comment, error) {
 	if call, ok := term.Value.(ast.Call); ok {
-		if bi, found := ast.BuiltinMap[call[0].String()]; found {
-			switch bi.Infix {
-			case "==", "!=", "<", ">", "<=", ">=", "in":
-				return w.writeTermWithParens(true, term, comments)
-			}
+		if bi, found := ast.BuiltinMap[call[0].String()]; found && isRelationInfix(bi.Infix) {
+			return w.writeTermWithParens(true, term, comments)
 		}
 	}
 	return w.writeTerm(term, comments)
+}
+
+// isRelationInfix reports whether infix is a comparison or membership operator.
+func isRelationInfix(infix string) bool {
+	switch infix {
+	case "==", "!=", "<", ">", "<=", ">=", "in":
+		return true
+	}
+	return false
+}
+
+// infixOperandWriter returns the writer for the operands of an expression-level
+// infix call. Operands of arithmetic and set operators keep parentheses around
+// nested calls, like writeCall does, since dropping them can change precedence:
+// `(1 + 2) * 3` must not become `1 + 2 * 3`.
+func (w *writer) infixOperandWriter(bi *ast.Builtin) func(*ast.Term, []*ast.Comment) ([]*ast.Comment, error) {
+	if bi.Infix == ast.Equality.Infix || isRelationInfix(bi.Infix) {
+		return w.writeRelationOperand
+	}
+	return w.writeCallOperand
+}
+
+// writeCallOperand writes term, with parentheses if it is a call.
+func (w *writer) writeCallOperand(term *ast.Term, comments []*ast.Comment) ([]*ast.Comment, error) {
+	return w.writeTermWithParens(true, term, comments)
 }
 
 func (w *writer) writeTermWithParens(parens bool, term *ast.Term, comments []*ast.Comment) ([]*ast.Comment, error) {
@@ -1961,6 +1988,38 @@ func (w *writer) writeTermParens(parens bool, term *ast.Term, comments []*ast.Co
 	return comments, nil
 }
 
+// multiLineTemplateText returns s, a string part of a multi-line template string, as it is written
+// in the template. In a multi-line template string a backslash directly before an interpolation
+// would escape its opening brace, and the text has no way of writing a literal backslash there.
+// When s is followed by an interpolation, its trailing backslashes are therefore written as an
+// interpolated string instead.
+func multiLineTemplateText(s string, beforeExpr bool) string {
+	trailing := ""
+	if beforeExpr {
+		if n := len(s) - len(strings.TrimRight(s, `\`)); n > 0 {
+			s, trailing = s[:len(s)-n], `{"`+strings.Repeat(`\\`, n)+`"}`
+		}
+	}
+
+	return ast.EscapeTemplateStringStringPart(s) + trailing
+}
+
+func isStringTerm(n ast.Node) bool {
+	t, ok := n.(*ast.Term)
+	if !ok {
+		return false
+	}
+	_, ok = t.Value.(ast.String)
+	return ok
+}
+
+func partAt(parts []ast.Node, i int) ast.Node {
+	if i < len(parts) {
+		return parts[i]
+	}
+	return nil
+}
+
 func (w *writer) writeTemplateString(ts *ast.TemplateString, comments []*ast.Comment) ([]*ast.Comment, error) {
 	w.write("$")
 	if ts.MultiLine {
@@ -1969,6 +2028,7 @@ func (w *writer) writeTemplateString(ts *ast.TemplateString, comments []*ast.Com
 		w.write(`"`)
 	}
 
+	var text string
 	for i, p := range ts.Parts {
 		switch x := p.(type) {
 		case *ast.Expr:
@@ -2021,7 +2081,15 @@ func (w *writer) writeTemplateString(ts *ast.TemplateString, comments []*ast.Com
 		case *ast.Term:
 			if s, ok := x.Value.(ast.String); ok {
 				if ts.MultiLine {
-					w.write(ast.EscapeTemplateStringStringPart(string(s)))
+					// Adjacent string parts are written as one piece of text, so collect them
+					// and write the text once the next part is not a string.
+					text += string(s)
+					if i+1 < len(ts.Parts) && isStringTerm(ts.Parts[i+1]) {
+						continue
+					}
+					_, beforeExpr := partAt(ts.Parts, i+1).(*ast.Expr)
+					w.write(multiLineTemplateText(text, beforeExpr))
+					text = ""
 				} else {
 					str := ast.EscapeTemplateStringStringPart(s.String())
 					w.write(str[1 : len(str)-1])

@@ -140,6 +140,10 @@ func TestObjectInsertGetLen(t *testing.T) {
 		{[][2]string{{`0`, `value`}, {`1`, `value1`}, {`1`, `value2`}, {`1.5`, `value`}}, map[string]string{`0`: `value`, `1`: `value2`, `1.5`: `value`}},
 		{[][2]string{{`"string"`, `value1`}, {`"string"`, `value2`}}, map[string]string{`"string"`: `value2`}},
 		{[][2]string{{`["other"]`, `value1`}, {`["other"]`, `value2`}}, map[string]string{`["other"]`: `value2`}},
+		{[][2]string{{`0`, `"a"`}, {`false`, `"b"`}, {`0`, `"c"`}}, map[string]string{`0`: `"c"`, `false`: `"b"`}},
+		{[][2]string{{`1`, `"a"`}, {`true`, `"b"`}, {`1`, `"c"`}}, map[string]string{`1`: `"c"`, `true`: `"b"`}},
+		{[][2]string{{`"k"`, `1`}, {`["k"]`, `2`}, {`"k"`, `9`}}, map[string]string{`"k"`: `9`, `["k"]`: `2`}},
+		{[][2]string{{`"k"`, `1`}, {`0`, `"a"`}, {`false`, `"b"`}, {`"k"`, `9`}}, map[string]string{`"k"`: `9`, `0`: `"a"`, `false`: `"b"`}},
 	}
 
 	for _, tc := range tests {
@@ -156,10 +160,16 @@ func TestObjectInsertGetLen(t *testing.T) {
 			t.Errorf("Expected the object to have %v entries", len(tc.expected))
 		}
 
+		want := NewObject()
 		for k, v := range tc.expected {
 			if x := o.Get(MustParseTerm(k)); x == nil || !MustParseTerm(v).Equal(x) {
 				t.Errorf("Expected the object to contain %v", k)
 			}
+			want.Insert(MustParseTerm(k), MustParseTerm(v))
+		}
+
+		if o.Hash() != want.Hash() {
+			t.Errorf("Expected %v to have the same hash as %v", o, want)
 		}
 	}
 }
@@ -537,6 +547,29 @@ func TestIsScalar(t *testing.T) {
 		term := MustParseTerm(tc.term)
 		if IsScalar(term.Value) != tc.expected {
 			t.Errorf("Expected IsScalar(%v) = %v", term, tc.expected)
+		}
+	}
+}
+
+func TestStorageKey(t *testing.T) {
+	tests := []struct {
+		term     string
+		expected string
+		ok       bool
+	}{
+		{`"string"`, "string", true},
+		{"3", "3", true},
+		{"3.14", "3.14", true},
+		{"6e7", "6e7", true},
+		{"false", "", false},
+		{"null", "", false},
+		{"[1,2,3]", "", false},
+		{`{"a": 1}`, "", false},
+	}
+	for _, tc := range tests {
+		term := MustParseTerm(tc.term)
+		if s, ok := StorageKey(term.Value); s != tc.expected || ok != tc.ok {
+			t.Errorf("Expected StorageKey(%v) = %q, %v; got %q, %v", term, tc.expected, tc.ok, s, ok)
 		}
 	}
 }
@@ -944,6 +977,48 @@ func TestSetOperations(t *testing.T) {
 			t.Errorf("Expected %v for %v %v %v but got: %v", s3, tc.a, tc.op, tc.b, result)
 		}
 	}
+}
+
+func TestSetInternedEmptyImmutable(t *testing.T) {
+	s := MustParseTerm(`{1,2,3}`).Value.(Set)
+
+	// Diff of a set with itself yields the shared interned empty set.
+	empty := s.Diff(s)
+	if empty.Len() != 0 {
+		t.Fatalf("expected empty set from Diff, got %v", empty)
+	}
+	if Value(empty) != InternedEmptySetValue {
+		t.Fatalf("expected Diff to return the interned empty set singleton")
+	}
+
+	// Mutating the shared singleton must fail loudly rather than corrupt it.
+	assertSetMutationPanics(t, empty)
+
+	// A separately obtained empty result is still empty, proving the attempted
+	// mutation did not leak into the process-wide singleton.
+	other := MustParseTerm(`{4,5}`).Value.(Set)
+	stillEmpty := other.Diff(other)
+	if stillEmpty.Len() != 0 {
+		t.Fatalf("interned empty set was corrupted, got %v", stillEmpty)
+	}
+
+	// The exported interned values guard mutation directly as well.
+	assertSetMutationPanics(t, InternedEmptySetValue.(Set))
+	assertSetMutationPanics(t, InternedEmptySet.Value.(Set))
+}
+
+func assertSetMutationPanics(t *testing.T, s Set) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("expected mutating the interned empty set to panic")
+		}
+		if msg, ok := r.(string); !ok || !strings.Contains(msg, "interned set") {
+			t.Fatalf("unexpected panic value: %v", r)
+		}
+	}()
+	s.Add(StringTerm("admin"))
 }
 
 func TestSetCopy(t *testing.T) {
@@ -1632,11 +1707,16 @@ func TestLazyObjectCopy(t *testing.T) {
 		},
 	})
 	y := x.Copy()
-	_, ok := y.(*lazyObj)
-	if !ok {
-		t.Errorf("expected Get() to return another lazy object, got %v %[1]T", y)
-	}
+	y.Insert(StringTerm("d"), BooleanTerm(true))
+	y.Get(StringTerm("a")).Value.(Object).Insert(StringTerm("e"), BooleanTerm(true))
 	assertForced(t, x, false)
+
+	if exp, act := `{"a": {"b": {"c": true}}}`, x.String(); act != exp {
+		t.Errorf("expected copy to leave the original as %v, got %v", exp, act)
+	}
+	if exp, act := `{"a": {"b": {"c": true}, "e": true}, "d": true}`, y.String(); act != exp {
+		t.Errorf("expected copy %v, got %v", exp, act)
+	}
 }
 
 func TestLazyObjectLen(t *testing.T) {
@@ -1736,8 +1816,9 @@ func TestEscapeTemplateStringStringPart(t *testing.T) {
 	}{
 		{inp: "", exp: ""},
 		{inp: "{", exp: "\\{"},
-		{inp: "\\{", exp: "\\{"},
-		{inp: "{\\{}", exp: "\\{\\{}"},
+		{inp: "\\{", exp: "\\\\{"},
+		{inp: "{\\{}", exp: "\\{\\\\{}"},
+		{inp: "C:\\\\{x}", exp: "C:\\\\\\{x}"},
 		{inp: "\n{", exp: "\n\\{"},
 		{inp: "}{", exp: "}\\{"},
 		{inp: "no curly!!!", exp: "no curly!!!"},
@@ -1756,31 +1837,37 @@ func TestEscapeTemplateStringStringPart(t *testing.T) {
 	}
 }
 
-func TestCountUnescapedLeftCurly(t *testing.T) {
+func TestTemplateStringStringRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		inp string
-		exp int
-	}{
-		{inp: "", exp: 0},
-		{inp: "{", exp: 1},
-		{inp: "\\{", exp: 0},
-		{inp: "{\\{}", exp: 1},
-		{inp: "\n{", exp: 1},
-		{inp: "}{", exp: 1},
-		{inp: "no curly!!!", exp: 0},
-		{inp: "{unes{caped", exp: 2},
-		{inp: "{{{{{{{{{{", exp: 10},
-		{inp: "\\{{\\{{\\{{", exp: 3},
+	cases := []string{
+		"$`C:\\\\{x}`",
+		"$`C:\\\\\\{x}`",
+		`$"a\\\{b"`,
+		"$`{\"C:\\\\\"}{x}`",
+		`$"{"C:\\"}{x}"`,
+		"$`{\"C:\\\\\\\\\"}{x}`",
 	}
 
 	for _, c := range cases {
-		t.Run(fmt.Sprintf("%q", c.inp), func(t *testing.T) {
+		t.Run(c, func(t *testing.T) {
 			t.Parallel()
 
-			if got := countUnescapedLeftCurly(c.inp); got != c.exp {
-				t.Fatalf("\nexp %d\ngot %d", c.exp, got)
+			exp := MustParseTerm(c).Value.(*TemplateString)
+			if l := len(exp.String()); l != exp.StringLength() {
+				t.Errorf("StringLength() = %d, len(String()) = %d", exp.StringLength(), l)
+			}
+
+			act, err := ParseTerm(exp.String())
+			if err != nil {
+				t.Fatalf("failed to parse %q: %v", exp.String(), err)
+			}
+
+			// String always prints the single-line form, so compare the parts only
+			if parts := act.Value.(*TemplateString).Parts; !slices.EqualFunc(exp.Parts, parts, func(a, b Node) bool {
+				return a.(interface{ String() string }).String() == b.(interface{ String() string }).String()
+			}) {
+				t.Fatalf("\nexp %v\ngot %v", exp.Parts, parts)
 			}
 		})
 	}

@@ -419,6 +419,11 @@ func TestBaseDocEqIndexing(t *testing.T) {
 	element_lookup_literal contains 1 if { c = {"g1", "g2"}; g = c[k]; s = input.subjects[i]; data.groups[g].members[s] }
 	element_lookup_literal contains 2 if { c = {"g3"}; g = c[k]; s = input.subjects[i]; data.groups[g].members[s] }
 	`, opts)
+	lookupKeyMod := MustParseModuleWithOpts(`package test
+
+	number_key contains 1 if { data.roles[input.id] }
+	number_key contains 2 if { input.other }
+	`, opts)
 	elementData := `{
 		"roles": {"bob": ["admin", "dev"]},
 		"groups": {"g1": {"members": {"alice": true}}, "g2": {"members": {"bob": true}}, "g3": {"members": {"carol": true}}}
@@ -1876,6 +1881,38 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			expectedRS: RuleSet{literalMod.Rules[25]},
 		},
 		{
+			note:       "collection key: a number addresses the string key of the same text",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 123}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: RuleSet{lookupKeyMod.Rules[0]},
+		},
+		{
+			note:       "collection key: a decimal number as the store read forms it",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 1.5}`,
+			data:       `{"roles": {"1.5": true}}`,
+			expectedRS: RuleSet{lookupKeyMod.Rules[0]},
+		},
+		{
+			note:       "collection key: number key absent",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 124}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: []string{},
+		},
+		{
+			note:       "collection key: a boolean addresses nothing",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": true}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: []string{},
+		},
+		{
 			note:       "element: compared to a scalar",
 			module:     elementMod,
 			ruleset:    "element_eq",
@@ -2075,6 +2112,7 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Unexpected error during index lookup: %v", err)
 			}
+			assertLazyAgrees(t, isVirtual, rules, false, testResolver{input: input, data: data, unknownRefs: unknownRefs, args: tc.args}, result)
 
 			if tc.checkResult != nil {
 				tc.checkResult(t, result)
@@ -2829,6 +2867,7 @@ r = local0 if {
 			if err != nil {
 				t.Fatalf("Unexpected error during index lookup: %v", err)
 			}
+			assertLazyAgrees(t, func(Ref) bool { return false }, rules, tc.disableIndexing, testResolver{input: input, unknownRefs: unknownRefs}, result)
 
 			if tc.expectedRS != nil && !NewRuleSet(result.Rules...).Equal(expectedRS) {
 				t.Errorf("Expected ruleset %v but got: %v", expectedRS, result.Rules)

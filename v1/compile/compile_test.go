@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/open-policy-agent/opa/internal/compiledrules"
 	"github.com/open-policy-agent/opa/internal/debug"
 	"github.com/open-policy-agent/opa/internal/file/archive"
 	"github.com/open-policy-agent/opa/internal/ref"
@@ -26,6 +27,7 @@ import (
 	"github.com/open-policy-agent/opa/v1/format"
 	"github.com/open-policy-agent/opa/v1/ir"
 	"github.com/open-policy-agent/opa/v1/loader"
+	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/util"
 	"github.com/open-policy-agent/opa/v1/util/test"
 )
@@ -2119,6 +2121,56 @@ p if {
 	}
 }
 
+func TestCompilerOptimizationV0SupportRuleLocations(t *testing.T) {
+	files := map[string]string{
+		"a.rego": `package x
+import rego.v1
+r[k] if { some k in input.ks }
+`,
+		"main.rego": `package x
+contains[y] { y := input.ys[_] }
+allow { r[input.k] == true; contains[input.y] }
+`,
+	}
+
+	test.WithTestFS(files, true, func(root string, fsys fs.FS) {
+		buf := bytes.NewBuffer(nil)
+		compiler := New().
+			WithRegoVersion(ast.RegoV0).
+			WithFS(fsys).
+			WithPaths(root).
+			WithOptimizationLevel(1).
+			WithEntrypoints("x/allow").
+			WithOutput(buf)
+		if err := compiler.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		b, err := bundle.NewReader(buf).WithRegoVersion(ast.RegoV0).Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rs, err := rego.New(
+			rego.Query("data.x.allow"),
+			rego.ParsedBundle("bundle.tar.gz", &b),
+			rego.Input(map[string]any{
+				"ks": []string{"a"},
+				"k":  "a",
+				"ys": []string{"z"},
+				"y":  "z",
+			}),
+			rego.SetRegoVersion(ast.RegoV0),
+		).Eval(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs) != 1 || len(rs[0].Expressions) != 1 || rs[0].Expressions[0].Value != true {
+			t.Fatalf("expected data.x.allow to be true, got %v", rs)
+		}
+	})
+}
+
 func modulesToString(modules []bundle.ModuleFile) string {
 	var buf bytes.Buffer
 	for i, m := range modules {
@@ -2630,6 +2682,116 @@ func TestCompilerWasmTargetLazyCompile(t *testing.T) {
 			}
 
 			ensureEntrypointRemoved(t, compiler.bundle, "test/p")
+		})
+	}
+}
+
+func TestCompilerPlanTargetOptimizationLocations(t *testing.T) {
+	files := map[string]string{
+		"test.rego": `package test
+import rego.v1
+
+r[k] := "first" if { k := input.k }
+r[k] := "second" if { k := input.k }
+`,
+	}
+
+	test.WithTestFS(files, true, func(root string, fsys fs.FS) {
+		compiler := New().
+			WithRegoVersion(ast.RegoV1).
+			WithFS(fsys).
+			WithPaths(root).
+			WithTarget(TargetPlan).
+			WithEntrypoints("test/r").
+			WithOptimizationLevel(1)
+		if err := compiler.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		var locations []*ir.Location
+		var walkBlock func(*ir.Block)
+		walkBlock = func(block *ir.Block) {
+			for _, stmt := range block.Stmts {
+				switch stmt := stmt.(type) {
+				case *ir.ObjectInsertOnceStmt:
+					locations = append(locations, stmt.GetLocation())
+				case *ir.BlockStmt:
+					for _, nested := range stmt.Blocks {
+						walkBlock(nested)
+					}
+				case *ir.ScanStmt:
+					walkBlock(stmt.Block)
+				case *ir.NotStmt:
+					walkBlock(stmt.Block)
+				case *ir.WithStmt:
+					walkBlock(stmt.Block)
+				}
+			}
+		}
+
+		for _, plan := range compiler.policy.Plans.Plans {
+			for _, block := range plan.Blocks {
+				walkBlock(block)
+			}
+		}
+		for _, fn := range compiler.policy.Funcs.Funcs {
+			for _, block := range fn.Blocks {
+				walkBlock(block)
+			}
+		}
+
+		if len(locations) != 2 {
+			t.Fatalf("expected two ObjectInsertOnceStmt locations, got %d", len(locations))
+		}
+		for i, wantRow := range []int{4, 5} {
+			loc := locations[i]
+			if loc == nil {
+				t.Fatalf("ObjectInsertOnceStmt %d has no location", i)
+			}
+			if loc.Row != wantRow {
+				t.Errorf("ObjectInsertOnceStmt %d: expected row %d, got %d", i, wantRow, loc.Row)
+			}
+			if got := compiler.policy.Static.Files[loc.File].Value; got != "test.rego" {
+				t.Errorf("ObjectInsertOnceStmt %d: expected file test.rego, got %q", i, got)
+			}
+		}
+	})
+}
+
+func TestCompilerWasmTargetOptimizeDynamicBuiltin(t *testing.T) {
+	files := map[string]string{
+		"policy.rego": `package authz
+		import rego.v1
+
+		default allow := false
+
+		allow if {
+			"Group:1001" in graph.reachable(data.membership, {input.user})
+			"ResourceGroup:1001" in graph.reachable(data.membership, {input.resource})
+		}`,
+	}
+
+	for _, level := range []int{1, 2} {
+		t.Run(fmt.Sprintf("optimization_level_%d", level), func(t *testing.T) {
+			test.WithTestFS(files, true, func(root string, fsys fs.FS) {
+				compiler := New().
+					WithRegoVersion(ast.RegoV1).
+					WithFS(fsys).
+					WithPaths(root).
+					WithTarget(TargetWasm).
+					WithEntrypoints("authz/allow").
+					WithOptimizationLevel(level).
+					WithCapabilities(wasmABIVersions(ast.WasmABIVersion{Version: 1}))
+				if err := compiler.Build(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(compiler.policy.Static.Files) == 0 {
+					t.Fatal("expected source file locations in compiled policy")
+				}
+				if len(compiler.bundle.WasmModules) != 1 {
+					t.Fatalf("expected 1 Wasm module, got %d", len(compiler.bundle.WasmModules))
+				}
+			})
 		})
 	}
 }
@@ -4617,5 +4779,176 @@ func TestPruneAnnotationsAndCommentsWithoutLocations(t *testing.T) {
 	}
 	if len(comments) != len(mod.Comments) {
 		t.Errorf("comments: %v", comments)
+	}
+}
+
+func TestCompilerOptimizationMocksPerEntrypoint(t *testing.T) {
+	tests := []struct {
+		note        string
+		files       map[string]string
+		inputs      []string
+		rules       []string
+		entrypoints [][]string
+	}{
+		{
+			note: "function mocks",
+			files: map[string]string{
+				"test.rego": `
+					package test
+
+					f(x) := x * 2
+
+					p if { q with f as 1 }
+					s if { q with f as 100 }
+					r if { q }
+					q if {
+						input.n > 3
+						f(input.n) == input.m
+					}
+				`,
+			},
+			inputs:      []string{`{"n": 5, "m": 1}`, `{"n": 5, "m": 10}`, `{"n": 5, "m": 100}`},
+			rules:       []string{"p", "s", "r"},
+			entrypoints: [][]string{{"test/p", "test/s", "test/r"}, {"test/r", "test/s", "test/p"}},
+		},
+		{
+			note: "data mocks",
+			files: map[string]string{
+				"test.rego": `
+					package test
+
+					p if { q with data.max as 100 }
+					s if { q with data.max as 1000 }
+					r if { q }
+					q if input.n < data.max
+				`,
+				"data.json": `{"max": 10}`,
+			},
+			inputs:      []string{`{"n": 5}`, `{"n": 50}`, `{"n": 500}`},
+			rules:       []string{"p", "s", "r"},
+			entrypoints: [][]string{{"test/p", "test/s", "test/r"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.note, func(t *testing.T) {
+			query := func(t *testing.T, opts ...func(*rego.Rego)) map[string]bool {
+				t.Helper()
+				got := map[string]bool{}
+				for _, in := range tc.inputs {
+					for _, rule := range tc.rules {
+						rs, err := rego.New(append(opts,
+							rego.Query("data.test."+rule),
+							rego.Input(util.MustUnmarshalJSON([]byte(in))),
+						)...).Eval(t.Context())
+						if err != nil {
+							t.Fatal(err)
+						}
+						got[in+" "+rule] = rs.Allowed()
+					}
+				}
+				return got
+			}
+
+			for _, level := range []int{1, 2} {
+				for _, eps := range tc.entrypoints {
+					test.WithTempFS(tc.files, func(root string) {
+						compiler := New().
+							WithRegoVersion(ast.RegoV1).
+							WithPaths(root).
+							WithOptimizationLevel(level).
+							WithEntrypoints(eps...)
+						if err := compiler.Build(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+
+						want := query(t, rego.Load([]string{root}, nil))
+						got := query(t, rego.ParsedBundle("optimized", compiler.Bundle()))
+						for k, w := range want {
+							if got[k] != w {
+								t.Errorf("%v (-O=%d, entrypoints %v): optimized %v, unoptimized %v", k, level, eps, got[k], w)
+							}
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+// Compiling the rule sets is what checks the policies then.
+func TestCompilerBuildCompiledRulesChecks(t *testing.T) {
+	files := map[string]string{
+		".manifest":  `{"compiled": true}`,
+		"authz.rego": "package authz\n\nallow if input.x == 1\n\nbad if count(1)\n",
+	}
+	test.WithTempFS(files, func(root string) {
+		err := New().WithRegoVersion(ast.RegoV1).WithPaths(root).WithAsBundle(true).
+			WithOutput(bytes.NewBuffer(nil)).Build(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "rego_type_error") {
+			t.Fatalf("expected a type error, got %v", err)
+		}
+	})
+}
+
+func TestCompilerBuildCompiledRules(t *testing.T) {
+	var src strings.Builder
+	src.WriteString("package authz\n\n")
+	for i := range 10 { // the fewest rules a rule set is compiled with
+		fmt.Fprintf(&src, "allow if input.user == \"user-%d\"\n", i)
+	}
+	for _, tc := range []struct {
+		generated, enabled bool
+		options            bool // set by options rather than in the manifest, not as a bundle
+	}{
+		{generated: true, enabled: true},
+		{enabled: true},
+		{generated: true},
+		{generated: true, enabled: true, options: true},
+		{enabled: true, options: true},
+	} {
+		t.Run(fmt.Sprintf("generated=%v,compiled=%v,options=%v", tc.generated, tc.enabled, tc.options), func(t *testing.T) {
+			files := map[string]string{"authz.rego": src.String()}
+			if !tc.options {
+				files[".manifest"] = fmt.Sprintf(`{"generated": %v, "compiled": %v}`, tc.generated, tc.enabled)
+			}
+			test.WithTempFS(files, func(root string) {
+				buf, dbg := bytes.NewBuffer(nil), bytes.NewBuffer(nil)
+				c := New().WithRegoVersion(ast.RegoV1).WithPaths(root).WithAsBundle(!tc.options).
+					WithOutput(buf).WithDebug(dbg)
+				if tc.options {
+					c = c.WithGenerated(tc.generated).WithCompiledRules(tc.enabled)
+				}
+				err := c.Build(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := bundle.NewReader(buf).WithCompiledRules(true).Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The reader leaves the rules of compiled rule sets out.
+				if parsed := len(b.Modules[0].Parsed.Rules); (parsed == 0) != tc.enabled {
+					t.Fatalf("expected compiled rules to be used: %v, got %d parsed rules", tc.enabled, parsed)
+				}
+				if !tc.enabled {
+					return
+				}
+				_, sets, err := compiledrules.Read(b.CompiledRules, func(string) []byte { return b.Modules[0].Raw })
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := sets[0].Rules.Rule(3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.generated && r.Location != nil || !tc.generated && (r.Location == nil || r.Location.Row != 6 || r.Location.File != b.Modules[0].Path) {
+					t.Errorf("expected a location: %v, got %v", !tc.generated, r.Location)
+				}
+				if logged := strings.Contains(dbg.String(), "compiled rules: compiling data.authz.allow (10 rules)"); logged != tc.enabled {
+					t.Errorf("expected the rule set to be logged: %v, got %q", tc.enabled, dbg.String())
+				}
+			})
+		})
 	}
 }
