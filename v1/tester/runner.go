@@ -67,6 +67,8 @@ type SubResult struct {
 	Fail       bool             `json:"fail,omitempty"`
 	Trace      []*topdown.Event `json:"-"`
 	SubResults SubResultMap     `json:"sub_results,omitempty"`
+	// BenchmarkResult is set when the test case was benchmarked on its own (opa test --bench).
+	BenchmarkResult *testing.BenchmarkResult `json:"benchmark_result,omitempty"`
 }
 
 type SubResultMap map[string]*SubResult
@@ -107,6 +109,30 @@ func (srm SubResultMap) update(path []string, i int, trace []*topdown.Event) boo
 	}
 
 	return fail
+}
+
+// find returns the sub-result at path, or nil if there is none.
+func (srm SubResultMap) find(path []string) *SubResult {
+	var sr *SubResult
+	for _, k := range path {
+		if sr = srm[k]; sr == nil {
+			return nil
+		}
+		srm = sr.SubResults
+	}
+	return sr
+}
+
+// fail marks the sub-result at path, and those above it, as failed.
+func (srm SubResultMap) fail(path []string) {
+	for _, k := range path {
+		sr := srm[k]
+		if sr == nil {
+			return
+		}
+		sr.Fail = true
+		srm = sr.SubResults
+	}
 }
 
 type unknownResolver struct{}
@@ -539,7 +565,7 @@ func (r *Runner) Run(ctx context.Context, modules map[string]*ast.Module) (chan 
 // RunTests executes tests found in either modules or bundles loaded on the runner.
 // Test results are sent as they complete and may arrive in any order.
 func (r *Runner) RunTests(ctx context.Context, txn storage.Transaction) (chan *Result, error) {
-	return r.runTests(ctx, txn, r.enablePrintStatements, r.runTest, r.parallel)
+	return r.runTests(ctx, txn, r.enablePrintStatements, r.withTimeout(r.runTest), r.parallel)
 }
 
 // RunBenchmarks executes tests similar to tester.Runner#RunTests but will repeat
@@ -552,6 +578,15 @@ func (r *Runner) RunBenchmarks(ctx context.Context, txn storage.Transaction, opt
 }
 
 type run func(context.Context, storage.Transaction, *ast.Module, *ast.Rule) (*Result, bool)
+
+// withTimeout returns f, run with the runner's timeout.
+func (r *Runner) withTimeout(f run) run {
+	return func(ctx context.Context, txn storage.Transaction, mod *ast.Module, rule *ast.Rule) (*Result, bool) {
+		ctx, cancel := context.WithTimeout(ctx, r.timeout)
+		defer cancel()
+		return f(ctx, txn, mod, rule)
+	}
+}
 
 func (r *Runner) setupTestRun(ctx context.Context, txn storage.Transaction, enablePrintStatements bool) (*regexp.Regexp, error) {
 	var testRegex *regexp.Regexp
@@ -695,11 +730,7 @@ func (r *Runner) runTests(ctx context.Context, txn storage.Transaction, enablePr
 						return
 					}
 
-					tr, stop := func() (*Result, bool) {
-						runCtx, cancel := context.WithTimeout(ctx, r.timeout)
-						defer cancel()
-						return runFunc(runCtx, txn, module, rule)
-					}()
+					tr, stop := runFunc(ctx, txn, module, rule)
 					ch <- tr
 					if stop {
 						cancelTests()
@@ -721,11 +752,7 @@ func (r *Runner) shouldRun(rule *ast.Rule, testRegex *regexp.Regexp) bool {
 		return false
 	}
 
-	var ref ast.Ref
-
 	for _, term := range ruleRef {
-		ref = ref.Append(term)
-
 		var n string
 		switch v := term.Value.(type) {
 		case ast.Var:
@@ -735,8 +762,10 @@ func (r *Runner) shouldRun(rule *ast.Rule, testRegex *regexp.Regexp) bool {
 		}
 
 		if strings.HasPrefix(n, TestPrefix) || strings.HasPrefix(n, SkipTestPrefix) {
-			// Even with the prefix it needs to pass the regex (if applicable)
-			fullName := rule.Module.Package.Path.Extend(ref).String()
+			// Even with the prefix it needs to pass the regex (if applicable).
+			// Match against the full ground ref so ref-named tests can be filtered
+			// by the segments following the test name.
+			fullName := rule.Module.Package.Path.Extend(ruleRef).String()
 			if testRegex != nil && !testRegex.MatchString(fullName) {
 				return false
 			}
@@ -753,6 +782,7 @@ func (r *Runner) shouldRun(rule *ast.Rule, testRegex *regexp.Regexp) bool {
 // are added can't introduce duplicates again.
 func rewriteDuplicateTestNames(compiler *ast.Compiler) *ast.Error {
 	count := map[string]int{}
+	seen := map[string][]ast.Ref{}
 	for _, mod := range compiler.Modules {
 		for _, rule := range mod.Rules {
 			name, ref := ruleName(rule.Head)
@@ -760,17 +790,26 @@ func rewriteDuplicateTestNames(compiler *ast.Compiler) *ast.Error {
 				continue
 			}
 
-			key := mod.Package.Path.Extend(ref).String()
-			if k, ok := count[key]; ok {
-				dynamicSuffix := rule.Head.Ref()[len(ref):]
-				newName := fmt.Sprintf("%s#%02d", name, k)
-				if len(ref) == 1 {
-					ref[0] = ast.VarTerm(newName)
-				} else {
-					ref[len(ref)-1] = ast.StringTerm(newName)
+			// Group by the test name segment, but only rename rules whose full
+			// ground ref conflicts with an earlier one: distinct ref-named tests
+			// sharing a prefix, such as `test_x.a` and `test_x.b`, are separate tests.
+			prefix := testNamePrefix(ref, name)
+			key := mod.Package.Path.Extend(prefix).String()
+			for _, prev := range seen[key] {
+				if testRefsConflict(prev, ref) {
+					dynamicSuffix := rule.Head.Ref()[len(prefix):]
+					newPrefix := prefix.Copy()
+					newName := fmt.Sprintf("%s#%02d", name, count[key])
+					if len(newPrefix) == 1 {
+						newPrefix[0] = ast.VarTerm(newName)
+					} else {
+						newPrefix[len(newPrefix)-1] = ast.StringTerm(newName)
+					}
+					rule.Head.SetRef(append(newPrefix, dynamicSuffix...))
+					break
 				}
-				rule.Head.SetRef(append(ref, dynamicSuffix...))
 			}
+			seen[key] = append(seen[key], ref.Copy())
 			count[key]++
 		}
 	}
@@ -839,11 +878,18 @@ func injectTestCaseFunc(compiler *ast.Compiler) *ast.Error {
 
 			// Construct test-case name
 			ref := rule.Head.Ref()
-			if len(ref) <= len(rRef) {
+			// Test-case terms start after the test name. Parameterized ref-named tests
+			// are evaluated at their full ground ref, so for those only the dynamic
+			// suffix is recorded and the ground segments in between are left out.
+			start := len(testNamePrefix(rRef, rName))
+			if rule.Head.DocKind() != ast.CompleteDoc {
+				start = len(rRef)
+			}
+			if len(ref) <= start {
 				// We only inject the test-case function if there is a rule ref "tail" behind the rule name
 				continue
 			}
-			argsRef := ref[len(rRef):]
+			argsRef := ref[start:]
 			args := ast.NewArray(argsRef...)
 
 			//
@@ -996,17 +1042,20 @@ func moveExpr(body ast.Body, from int, to int) (ast.Body, bool) {
 
 // ruleName is a helper to be used when checking if a function
 // (a) is a test, or
-// (b) needs to be skipped
-// -- it'll resolve `p.q.r` to `r`. For representing results, we'll
-// use rule.Head.Ref()
+// (b) needs to be skipped.
+//
+// It returns the first ref segment whose name starts with TestPrefix or
+// SkipTestPrefix, along with the ground prefix of the rule ref. The returned
+// ref therefore includes any ground segments that follow the test name, so
+// that ref-named tests such as `test_strings.case.lower_a` are identified by
+// their full path (see issue #9724). If no segment is a test name, the name of
+// the last ground segment and the whole ground prefix are returned.
 func ruleName(h *ast.Head) (string, ast.Ref) {
 	var n string
 
 	rgp := h.Ref().GroundPrefix()
-	i := 0
-
-	for i = range rgp {
-		switch v := rgp[i].Value.(type) {
+	for _, term := range rgp {
+		switch v := term.Value.(type) {
 		case ast.Var:
 			n = string(v)
 		case ast.String:
@@ -1019,7 +1068,39 @@ func ruleName(h *ast.Head) (string, ast.Ref) {
 		}
 	}
 
-	return n, rgp[:i+1]
+	return n, rgp
+}
+
+// testNamePrefix returns the prefix of the ground ref up to and including the
+// segment named name, as returned by ruleName. For tests whose name is not a
+// ref, this is the whole ground ref.
+func testNamePrefix(rgp ast.Ref, name string) ast.Ref {
+	for i, term := range rgp {
+		var n string
+		switch v := term.Value.(type) {
+		case ast.Var:
+			n = string(v)
+		case ast.String:
+			n = string(v)
+		}
+		if n == name {
+			return rgp[:i+1]
+		}
+	}
+	return rgp
+}
+
+// testRefsConflict reports whether two test rule refs in the same package
+// cannot both be defined, i.e. they are equal or one is a prefix of the other.
+// Refs that diverge at some segment, such as `test_x.a` and `test_x.b`, can
+// coexist in the same document.
+func testRefsConflict(a, b ast.Ref) bool {
+	for i := range min(len(a), len(b)) {
+		if !a[i].Equal(b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Runner) runTest(ctx context.Context, txn storage.Transaction, mod *ast.Module, rule *ast.Rule) (*Result, bool) {
@@ -1252,16 +1333,112 @@ func (r *Runner) runBenchmark(ctx context.Context, txn storage.Transaction, mod 
 		Skip:     strings.HasPrefix(ruleName, SkipTestPrefix),
 	}
 
-	var stop bool
-
 	t0 := time.Now()
+	defer func() { tr.Duration = time.Since(t0) }()
+
+	partial := rule.Head.DocKind() == ast.PartialObjectDoc
+	if partial && !tr.Skip {
+		if stop, done := r.benchmarkTestCases(ctx, txn, rule.Module.Package.Path.Extend(rf), options, tr); done {
+			return tr, stop
+		}
+	}
+
+	br, stop := r.benchmarkQuery(ctx, txn, rule.Module.Package.Path.Extend(rule.Head.Ref().GroundPrefix()), partial, options, tr)
+	tr.BenchmarkResult = &br
+
+	return tr, stop
+}
+
+// benchmarkTestCases benchmarks each test case of the parameterized test at query on
+// its own, the way separate tests are benchmarked. It first evaluates the whole test
+// once to find its test cases and to record its result in tr. Test cases that fail,
+// there or in their own benchmark, are reported as failed and not benchmarked, but
+// the other test cases still are. Each of these steps gets the runner's timeout. It
+// returns whether the test run should stop, and false for done if the test passed but
+// no test cases were found, in which case the test should be benchmarked as a whole.
+func (r *Runner) benchmarkTestCases(ctx context.Context, txn storage.Transaction, query ast.Ref, options BenchmarkOptions, tr *Result) (stop bool, done bool) {
+	evalCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	tracer := NewTestQueryTracer()
+	rs, err := rego.New(
+		rego.Store(r.store),
+		rego.Transaction(txn),
+		rego.Compiler(r.compiler),
+		rego.Query(query.String()),
+		rego.Runtime(r.runtime),
+		rego.Target(r.target),
+		rego.QueryTracer(tracer),
+	).Eval(evalCtx)
+
+	if err != nil {
+		tr.Error = err
+		return topdown.IsCancel(err) && evalCtx.Err() != context.DeadlineExceeded, true
+	} else if len(rs) == 0 {
+		tr.Fail = true
+		return false, true
+	}
+
+	tr.Fail, tr.SubResults = subResults(rs[0].Expressions[0].Value, tracer.Events())
+	// A failing test is not benchmarked as a whole, even if none of its test cases are.
+	done = tr.Fail
+
+	buf := new(bytes.Buffer)
+	for _, e := range tracer.Events() {
+		terms, ok := testCaseTerms(e)
+		if !ok {
+			continue
+		}
+
+		// Find the sub-result of this test case, named as in subResults.
+		names := make([]string, terms.Len())
+		caseRef := make([]*ast.Term, terms.Len())
+		for i := range terms.Len() {
+			names[i] = termToString(buf, terms.Elem(i))
+			caseRef[i] = terms.Elem(i)
+		}
+		sr := tr.SubResults.find(names)
+		if sr == nil || sr.Fail || len(sr.SubResults) > 0 || sr.BenchmarkResult != nil {
+			continue
+		}
+
+		// The test case gets its own result, so that its failure or error does not
+		// keep the other test cases from being benchmarked.
+		var caseResult Result
+		br, stop := r.benchmarkQuery(ctx, txn, query.Concat(caseRef), false, options, &caseResult)
+		if caseResult.Fail || caseResult.Error != nil {
+			tr.SubResults.fail(names)
+			tr.Fail = tr.Fail || caseResult.Fail
+			if tr.Error == nil {
+				tr.Error = caseResult.Error
+			}
+		} else {
+			sr.BenchmarkResult = &br
+		}
+		if stop {
+			return true, true
+		}
+		done = true
+	}
+
+	return false, done
+}
+
+// benchmarkQuery benchmarks the evaluation of query, which must be true, or for
+// partial, defined, within the runner's timeout. Errors and failures are recorded in
+// tr. It returns the result and whether the test run should stop.
+func (r *Runner) benchmarkQuery(ctx context.Context, txn storage.Transaction, query ast.Ref, partial bool, options BenchmarkOptions, tr *Result) (testing.BenchmarkResult, bool) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	var stop bool
 
 	br := testing.Benchmark(func(b *testing.B) {
 		pq, err := rego.New(
 			rego.Store(r.store),
 			rego.Transaction(txn),
 			rego.Compiler(r.compiler),
-			rego.Query(rule.Module.Package.Path.Extend(rule.Head.Ref().GroundPrefix()).String()),
+			rego.Query(query.String()),
 			rego.Runtime(r.runtime),
 			rego.Target(r.target),
 		).PrepareForEval(ctx)
@@ -1280,15 +1457,7 @@ func (r *Runner) runBenchmark(ctx context.Context, txn storage.Transaction, mod 
 		}
 
 		for b.Loop() {
-			opts := []rego.EvalOption{rego.EvalTransaction(txn), rego.EvalMetrics(m)}
-
-			var tracer *TestQueryTracer
-			if rule.Head.DocKind() == ast.PartialObjectDoc {
-				tracer = NewTestQueryTracer()
-				opts = append(opts, rego.EvalQueryTracer(tracer))
-			}
-
-			rs, err := pq.Eval(ctx, opts...)
+			rs, err := pq.Eval(ctx, rego.EvalTransaction(txn), rego.EvalMetrics(m))
 
 			if err != nil {
 				tr.Error = err
@@ -1299,8 +1468,8 @@ func (r *Runner) runBenchmark(ctx context.Context, txn storage.Transaction, mod 
 			} else if len(rs) == 0 {
 				tr.Fail = true
 				b.Fatal("Expected boolean result, got `undefined`")
-			} else if rule.Head.DocKind() == ast.PartialObjectDoc {
-				tr.Fail, tr.SubResults = subResults(rs[0].Expressions[0].Value, tracer.Events())
+			} else if partial {
+				continue
 			} else if pass, ok := rs[0].Expressions[0].Value.(bool); !ok || !pass {
 				tr.Fail = true
 				b.Fatal("Expected test to evaluate as true, got false")
@@ -1324,10 +1493,7 @@ func (r *Runner) runBenchmark(ctx context.Context, txn storage.Transaction, mod 
 		}
 	})
 
-	tr.Duration = time.Since(t0)
-	tr.BenchmarkResult = &br
-
-	return tr, stop
+	return br, stop
 }
 
 // Load returns modules and an in-memory store for running tests.

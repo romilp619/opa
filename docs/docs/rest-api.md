@@ -58,6 +58,13 @@ unsure of a value to use, you can use the name of the file containing the
 policy, e.g. `authz.rego`. Note that `opa run -s file.rego` will have
 `file.rego` as the ID in the Policy API.
 
+Modules in the `system` package namespace are protected by default: the
+endpoints below reject them with HTTP 400 and `GET /v1/policies` omits them. For
+requests on an existing `<id>` this is decided by the package of the stored
+module, and for `PUT` also by the package of the request body. See
+[Policy API protected packages](./configuration#policy-api-protected-packages) to
+change this.
+
 ### List Policies
 
 ```http
@@ -1450,7 +1457,7 @@ Compile API requests contain the following fields:
 | `query`    | `string`              | Yes      | The query to partially evaluate and compile.                                                                                                |
 | `input`    | `any`                 | No       | The input document to use during partial evaluation (default: undefined).                                                                   |
 | `options`  | `object[string, any]` | No       | Additional options to use during partial evaluation: `disableInlining` (default: undefined) and `nondeterminsticBuiltins` (default: false). |
-| `unknowns` | `array[string]`       | No       | The terms to treat as unknown during partial evaluation (default: `["input"]`]).                                                            |
+| `unknowns` | `array[string]`       | No       | The terms to treat as unknown during partial evaluation (default: `["input"]`). Refs must be ground (`input.x[0]`, not `input.x[_]`).       |
 
 #### Request Headers
 
@@ -1727,7 +1734,7 @@ OPA uses the `Accept` header to denote the target response format.
 | `options.maskRule`               | `string`                                                                                                                           | No                                                             | The rule to evaluate for generating column masks. Overrides any `mask_rule` annotations defined in the policy.                                                                                                      |
 | `options.targetDialects`         | `array[string]`, one of `ucast+all`, `ucast+minimal`, `ucast+prisma`, `ucast+linq`, `sql+sqlserver`, `sql+mysql`, `sql+postgresql` | Yes, if using `multitarget`. **Ignored for all other targets** | The output targets for partial evaluation. Different targets will have different constraints. Use [`Accept` header](#accept-header--controlling-the-target-response-format) to request a single compilation target. |
 | `options.targetSQLTableMappings` | `object[string, object[string, string]]`                                                                                           | No                                                             | A mapping between tables and columns. See the [example](#example-mapping-table-and-column-names) for the schema.                                                                                                    |
-| `unknowns`                       | `array[string]`                                                                                                                    | No                                                             | The terms to treat as unknown during partial evaluation (default: `[]`).                                                                                                                                            |
+| `unknowns`                       | `array[string]`                                                                                                                    | No                                                             | The terms to treat as unknown during partial evaluation (default: `[]`). Refs must be ground (`input.x[0]`, not `input.x[_]`).                                                                                      |
 
 #### Example Request
 
@@ -2235,6 +2242,22 @@ optional:
 OPA will respond with a 405 Error (Method Not Allowed) if the method used to
 access the URL is not supported. For example, if a client uses the _HEAD_ method
 to access any path within `/v1/data/{path:.*}`, a 405 will be returned.
+
+### Disabled APIs
+
+When OPA is started with [`opa serve`](./security#locked-down-server), the
+Policy API, writes through the Data API, the Query API, `POST /v1/compile`, the
+Config API and the Status API respond with a 403 Error (Forbidden) unless they
+are enabled with a flag, and requests that set the `explain`, `instrument`,
+`metrics` or `provenance` query parameters respond with a 400 Error (Bad
+Request). `GET /` always responds with a 403 Error.
+
+```json
+{
+  "code": "invalid_operation",
+  "message": "Policy API is disabled"
+}
+```
 
 ## Explanations
 

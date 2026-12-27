@@ -1997,6 +1997,59 @@ mixed(1, [a, 2], {"k": b}) := [a, b]
 	}
 }
 
+func TestEvalZeroArgFunctionCall(t *testing.T) {
+	t.Parallel()
+
+	module := `package test
+
+blocked() := input.blocked
+role() := r if { r := input.role } else := "none"
+default enabled() := true
+enabled() := input.enabled
+flag() := data.cfg.flag
+`
+
+	tests := []struct {
+		note    string
+		query   string
+		input   string
+		defined bool
+	}{
+		{note: "bare call", query: "data.test.blocked()", input: `{"blocked": true}`, defined: true},
+		{note: "bare call false", query: "data.test.blocked()", input: `{"blocked": false}`},
+		{note: "negated call", query: "not data.test.blocked()", input: `{"blocked": true}`},
+		{note: "negated call false", query: "not data.test.blocked()", input: `{"blocked": false}`, defined: true},
+		{note: "captured output", query: "x := data.test.blocked(); x == true", input: `{"blocked": true}`, defined: true},
+		{note: "else", query: "data.test.role()", input: `{}`, defined: true},
+		{note: "default", query: "data.test.enabled()", input: `{}`, defined: true},
+		{note: "with data", query: "data.test.flag() with data.cfg.flag as true", input: `{}`, defined: true},
+	}
+
+	compiler := ast.MustCompileModules(map[string]string{"test.rego": module})
+
+	for _, tc := range tests {
+		t.Run(tc.note, func(t *testing.T) {
+			t.Parallel()
+
+			qc := compiler.QueryCompiler()
+			body, err := qc.Compile(ast.MustParseBody(tc.query))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rs, err := NewQuery(body).WithCompiler(compiler).WithQueryCompiler(qc).WithStore(inmem.New()).
+				WithInput(ast.MustParseTerm(tc.input)).Run(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if defined := len(rs) > 0; defined != tc.defined {
+				t.Fatalf("expected defined=%v, got %v", tc.defined, rs)
+			}
+		})
+	}
+}
+
 func TestBiunifyArrays(t *testing.T) {
 	t.Parallel()
 
@@ -2138,4 +2191,119 @@ func TestEvalTermSetLookupOnGroundValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestEvalVirtualPartialReduceCopiesSharedLeafSet drives reduce directly. A
+// policy that places a shared set at a partial-object leaf and then extends it
+// with a contains rule (a single-value and a multi-value rule at the same ref)
+// is rejected by the partial-object conflict check, so no policy reaches this
+// copy path and we drive it directly. It proves the defensive copy keeps a
+// borrowed leaf set from being mutated in place, and that repeated
+// contributions to the same leaf copy only once.
+func TestEvalVirtualPartialReduceCopiesSharedLeafSet(t *testing.T) {
+	t.Parallel()
+
+	// Two contains rules at the same ground ref, so both contributions target
+	// the leaf set at data.test.roles.alice.granted.
+	module := ast.MustParseModule(`package test
+import rego.v1
+roles.alice.granted contains "admin" if true
+roles.alice.granted contains "editor" if true
+`)
+
+	// e.pos points at "roles" in data.test.roles.alice.granted, so objPath is
+	// ["alice"] and the leaf key is "granted".
+	e := evalVirtualPartial{pos: 2}
+	b := newBindings(nil)
+
+	// A set shared with another rule (here standing in for a compiled rule-head
+	// literal) sits at the leaf before the multi-value rules run.
+	shared := ast.NewSet(ast.StringTerm("viewer"))
+	result := ast.ObjectTerm(ast.Item(
+		ast.StringTerm("alice"),
+		ast.ObjectTerm(ast.Item(ast.StringTerm("granted"), ast.NewTerm(shared))),
+	))
+
+	var leaves leafObjects
+
+	out, _, err := e.reduce(module.Rules[0], b, result, &leaves)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	leafTerm1 := leafTermAt(t, out, "alice", "granted")
+
+	// The shared set must not be mutated in place.
+	if shared.Contains(ast.StringTerm("admin")) || shared.Len() != 1 {
+		t.Fatalf("shared leaf set was mutated: %v", shared)
+	}
+
+	out, _, err = e.reduce(module.Rules[1], b, out, &leaves)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	leafTerm2 := leafTermAt(t, out, "alice", "granted")
+
+	// The second contribution reuses the owned copy rather than copying again.
+	if leafTerm1 != leafTerm2 {
+		t.Fatalf("expected the leaf set to be copied only once")
+	}
+
+	leafSet := leafTerm2.Value.(ast.Set)
+	for _, want := range []string{"viewer", "admin", "editor"} {
+		if !leafSet.Contains(ast.StringTerm(want)) {
+			t.Fatalf("expected leaf set to contain %q, got %v", want, leafSet)
+		}
+	}
+	if shared.Contains(ast.StringTerm("admin")) || shared.Len() != 1 {
+		t.Fatalf("shared leaf set was mutated: %v", shared)
+	}
+}
+
+// TestEvalVirtualPartialReduceDoesNotMutateInternedEmpty proves reduce copies a
+// leaf set that is the shared interned empty set instead of mutating it, which
+// would otherwise corrupt the process-wide singleton (and now panic).
+func TestEvalVirtualPartialReduceDoesNotMutateInternedEmpty(t *testing.T) {
+	t.Parallel()
+
+	module := ast.MustParseModule(`package test
+import rego.v1
+roles.alice.granted contains "admin" if true
+`)
+
+	e := evalVirtualPartial{pos: 2}
+	b := newBindings(nil)
+
+	result := ast.ObjectTerm(ast.Item(
+		ast.StringTerm("alice"),
+		ast.ObjectTerm(ast.Item(ast.StringTerm("granted"), ast.InternedEmptySet)),
+	))
+
+	var leaves leafObjects
+	out, _, err := e.reduce(module.Rules[0], b, result, &leaves)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	leafSet := leafTermAt(t, out, "alice", "granted").Value.(ast.Set)
+	if !leafSet.Contains(ast.StringTerm("admin")) || leafSet.Len() != 1 {
+		t.Fatalf("expected leaf set {admin}, got %v", leafSet)
+	}
+	if ast.InternedEmptySetValue.(ast.Set).Len() != 0 {
+		t.Fatalf("interned empty set was corrupted")
+	}
+}
+
+func leafTermAt(t *testing.T, term *ast.Term, keys ...string) *ast.Term {
+	t.Helper()
+	cur := term
+	for _, k := range keys {
+		obj, ok := cur.Value.(ast.Object)
+		if !ok {
+			t.Fatalf("expected object at %q, got %v", k, cur)
+		}
+		if cur = obj.Get(ast.StringTerm(k)); cur == nil {
+			t.Fatalf("missing key %q", k)
+		}
+	}
+	return cur
 }

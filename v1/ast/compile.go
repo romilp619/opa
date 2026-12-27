@@ -16,6 +16,7 @@ import (
 
 	"github.com/open-policy-agent/opa/internal/debug"
 	"github.com/open-policy-agent/opa/internal/gojsonschema"
+	"github.com/open-policy-agent/opa/v1/ast/internal/keyword"
 	"github.com/open-policy-agent/opa/v1/ast/location"
 	"github.com/open-policy-agent/opa/v1/metrics"
 	"github.com/open-policy-agent/opa/v1/types"
@@ -146,6 +147,8 @@ type Compiler struct {
 	localvargen                *localVarGenerator
 	moduleLoader               ModuleLoader
 	externalSources            *util.HasherMap[Ref, ExternalRuleSource]
+	lazySets                   []*LazyRuleSet         // see WithLazyRuleSet
+	lazyRules                  map[*Rule]*LazyRuleSet // lazy rule sets by their placeholders in RuleTree
 	stages                     []stage
 	maxErrs                    int
 	errCount                   uint32
@@ -176,6 +179,8 @@ type Compiler struct {
 	compileInPlace             bool                          // whether Compile may mutate the modules it is given, instead of copying them
 	useTypeCheckAnnotations    bool                          // whether to provide annotated information (schemas) to the type checker
 	allowUndefinedFuncCalls    bool                          // don't error on calls to unknown functions.
+	externalFuncs              func(Ref) bool                // refs of functions defined outside the modules compiled, see WithExternalFunctionCalls
+	externalArity              map[string]int                // arity of the external functions called, from the calls
 	evalMode                   CompilerEvalMode              //
 	rewriteTestRulesForTracing bool                          // rewrite test rules to capture dynamic values for tracing.
 	defaultRegoVersion         RegoVersion
@@ -364,10 +369,7 @@ func (qc *QueryContext) Copy() *QueryContext {
 	if cpy.Package != nil {
 		cpy.Package = qc.Package.Copy()
 	}
-	cpy.Imports = make([]*Import, len(qc.Imports))
-	for i := range qc.Imports {
-		cpy.Imports[i] = qc.Imports[i].Copy()
-	}
+	cpy.Imports = util.Map(qc.Imports, (*Import).Copy)
 	return &cpy
 }
 
@@ -662,6 +664,24 @@ func (c *Compiler) WithAllowUndefinedFunctionCalls(allow bool) *Compiler {
 	return c
 }
 
+// WithExternalFunctionCalls lets rules call functions defined outside the
+// modules compiled, like another bundle's, which OPA compiles along with them
+// when it activates both. A call to a ground data reference for which external
+// returns true, and that no module compiled defines, compiles with
+// the function's arity taken from the calls: exactly from one whose result is
+// bound to a variable, and as the number of its operands from one written as a
+// statement. Safety is checked as usual; other undefined functions are errors.
+// Experimental.
+func (c *Compiler) WithExternalFunctionCalls(external func(Ref) bool) *Compiler {
+	c.externalFuncs = external
+	return c
+}
+
+func (c *Compiler) isExternalCall(ref Ref) bool {
+	return c.externalFuncs != nil && ref.IsGround() && ref.HasPrefix(DefaultRootRef) &&
+		c.builtins[ref.String()] == nil && len(c.GetRulesExact(ref)) == 0 && c.externalFuncs(ref)
+}
+
 // WithEvalMode allows setting the CompilerEvalMode of the compiler
 func (c *Compiler) WithEvalMode(e CompilerEvalMode) *Compiler {
 	c.evalMode = e
@@ -765,6 +785,9 @@ func (c *Compiler) GetArity(ref Ref) int {
 	}
 	rules := c.GetRulesExact(ref)
 	if len(rules) == 0 {
+		if arity, ok := c.externalArity[ref.String()]; ok {
+			return arity
+		}
 		return -1
 	}
 	return len(rules[0].Head.Args)
@@ -1196,6 +1219,10 @@ func (c *Compiler) buildRuleIndices() {
 			return true
 		}
 		rules := node.Values // must be len > 0 here
+		if index, ok := c.lazyIndex(rules); ok {
+			node.Index = index
+			return false
+		}
 		hasNonGroundRef := false
 		for _, r := range rules {
 			hasNonGroundRef = !r.Head.Ref().IsGround()
@@ -1253,12 +1280,10 @@ func (c *Compiler) buildComprehensionIndices() {
 // built-in function dependencies will have already been added by the type
 // checker.
 func (c *Compiler) buildRequiredCapabilities() {
-
 	features := map[string]struct{}{}
 
 	// extract required keywords from modules
-
-	keywords := map[string]struct{}{}
+	var keywords keyword.Bits
 
 	for _, name := range c.sorted {
 		baseline := c.moduleRegoVersion(c.Modules[name]).Min()
@@ -1274,26 +1299,16 @@ func (c *Compiler) buildRequiredCapabilities() {
 					features[FeatureRegoV2Import] = struct{}{}
 				}
 			case path.HasPrefix(futureKeywordsPrefix):
-				importable := futureKeywordsForBaseline(baseline)
-				if len(path) == 2 {
-					for kw := range importable {
-						// Don't output experimental keywords for wildcard imports
-						if _, internal := experimentalFutureKeywords[kw]; internal {
-							continue
-						}
-						keywords[kw] = struct{}{}
-					}
-				} else {
-					kw := string(path[2].Value.(String))
-					if _, ok := importable[kw]; ok {
-						keywords[kw] = struct{}{}
-					}
+				if importable := futureKeywordsForBaseline(baseline); len(path) == 2 {
+					keywords |= importable
+				} else if kw := keyword.Named(path[2].Value.(String)); importable.Has(kw) {
+					keywords |= kw
 				}
 			}
 		}
 	}
 
-	c.Required.FutureKeywords = util.KeysSorted(keywords)
+	c.Required.FutureKeywords = keywords.Names()
 
 	// extract required features from modules
 
@@ -1887,9 +1902,54 @@ func (c *Compiler) checkRuleConflicts() {
 }
 
 func (c *Compiler) checkUndefinedFuncs() {
+	c.inferExternalArities()
 	for _, name := range c.sorted {
 		c.err(checkUndefinedFuncs(c.TypeEnv, c.Modules[name], c.GetArity, c.RewrittenVars)...)
 	}
+	// Lazy rule sets were compiled without the functions they call outside their modules.
+	for _, set := range c.lazySets {
+		for _, ext := range set.Summary.External {
+			if arity := c.GetArity(ext.Ref); arity != ext.Arity {
+				c.err(externalArityError(set.Summary.Path, ext, arity))
+			}
+		}
+	}
+}
+
+// inferExternalArities sets the arity of each external function called from its
+// calls: exactly from one that the compiler gave an output var, else the fewest
+// operands any call has, all taken as passed in. checkUndefinedFuncs then
+// reports calls that don't fit it.
+func (c *Compiler) inferExternalArities() {
+	if c.externalFuncs == nil {
+		return
+	}
+	exact, stated := map[string]int{}, map[string]int{}
+	for _, name := range c.sorted {
+		WalkExprs(c.Modules[name], func(expr *Expr) bool {
+			if !expr.IsCall() || !c.isExternalCall(expr.Operator()) {
+				return false
+			}
+			key, n := expr.Operator().String(), len(expr.Operands())
+			if expr.Generated {
+				if _, ok := exact[key]; !ok {
+					exact[key] = n - 1
+				}
+			} else if prev, ok := stated[key]; !ok || n < prev {
+				stated[key] = n
+			}
+			return false
+		})
+	}
+	c.externalArity = stated
+	maps.Copy(c.externalArity, exact)
+}
+
+func externalArityError(set Ref, ext ExternalFunction, arity int) *Error {
+	if arity < 0 {
+		return NewError(CompileErr, nil, "compiled rules of %v call %v, which is undefined", set, ext.Ref)
+	}
+	return NewError(CompileErr, nil, "compiled rules of %v call %v with arity %d, which has arity %d", set, ext.Ref, ext.Arity, arity)
 }
 
 func checkUndefinedFuncs(env *TypeEnv, x any, arity func(Ref) int, rwVars map[Var]Var) (errs Errors) {
@@ -2020,6 +2080,9 @@ func compileSchema(goSchema any, allowNet []string) (*gojsonschema.Schema, error
 	var refLoader gojsonschema.JSONLoader
 	sl := gojsonschema.NewSchemaLoader()
 	sl.AllowNet = allowNet
+	// Schemas compiled here come from the policy author (annotations or -s),
+	// so local file references stay available.
+	sl.AllowFilesystem = true
 
 	if goSchema != nil {
 		refLoader = gojsonschema.NewGoLoader(goSchema)
@@ -2285,6 +2348,7 @@ func (c *Compiler) setAnnotationSet() {
 func (c *Compiler) checkTypes() {
 	// Recursion is caught in earlier step, so this cannot fail.
 	sorted, _ := c.Graph.Sort()
+	env, sorted := c.seedLazyTypes(sorted)
 	checker := newTypeChecker().
 		WithAllowNet(c.capabilities.AllowNet).
 		WithSchemaSet(c.schemaSet).
@@ -2292,16 +2356,22 @@ func (c *Compiler) checkTypes() {
 		WithBuiltins(c.builtins).
 		WithRequiredCapabilities(c.Required).
 		WithVarRewriter(rewriteRefErrVars(c.localvargen.subjects, c.RewrittenVars)).
+		WithDedupedRefs(c.localvargen.dedupedRefs).
 		WithDependentsResolver(c.dependentRuleRefs).
+		WithDependenciesResolver(c.ruleDependencies).
 		WithReplacedRules(c.replacedRules).
-		WithAllowUndefinedFunctionCalls(c.allowUndefinedFuncCalls)
+		WithFunctionRules(c.GetRulesExact).
+		WithAllowUndefinedFunctionCalls(c.allowUndefinedFuncCalls).
+		WithExternalFunctions(c.isExternalCall)
 	var as *AnnotationSet
 	if c.useTypeCheckAnnotations {
 		as = c.annotationSet
 	}
-	env, errs := checker.CheckTypes(c.TypeEnv, sorted, as)
+	env, errs := checker.CheckTypes(env, sorted, as)
+	c.localvargen.dedupedRefs = nil
 	c.errRecoverable(errs...)
 	c.TypeEnv = env
+	c.checkLazyBuiltins()
 }
 
 // replacedRules returns the rules that the with modifier of any module could replace.
@@ -2357,6 +2427,38 @@ func (c *Compiler) dependentRuleRefs(ref Ref) []Ref {
 	return refs
 }
 
+// ruleDependencies returns the rules that ref could refer to, together with the
+// rules that they transitively depend on.
+func (c *Compiler) ruleDependencies(ref Ref) []*Rule {
+	if c.Graph == nil {
+		return nil
+	}
+
+	var rules []*Rule
+	visited := map[*Rule]struct{}{}
+
+	var visit func(*Rule)
+	visit = func(rule *Rule) {
+		if _, ok := visited[rule]; ok {
+			return
+		}
+		visited[rule] = struct{}{}
+		rules = append(rules, rule)
+		for dependency := range c.Graph.Dependencies(rule) {
+			visit(dependency.(*Rule))
+		}
+	}
+
+	for _, rule := range c.GetRulesDynamicWithOpts(ref, RulesOptions{IncludeHiddenModules: true}) {
+		// Else clauses are rules of their own.
+		for r := rule; r != nil; r = r.Else {
+			visit(r)
+		}
+	}
+
+	return rules
+}
+
 func (c *Compiler) checkUnsafeBuiltins() {
 	if len(c.unsafeBuiltinsMap) == 0 {
 		return
@@ -2390,6 +2492,11 @@ func (c *Compiler) compile() {
 	plan := c.getOrBuildPlan()
 
 	defer c.sortErrors()
+	defer func() {
+		if c.localvargen != nil {
+			c.localvargen.dedupedRefs = nil
+		}
+	}()
 
 	if c.metrics != nil {
 		for _, s := range plan.stages {
@@ -2590,6 +2697,13 @@ func (c *Compiler) getExports() *util.HasherMap[Ref, []Ref] {
 			refs = append(refs, rule.Head.Ref().GroundPrefix())
 		}
 		rules.Put(mod.Package.Path, refs)
+	}
+
+	// Rules of a package refer to its lazy rule sets by name too.
+	for _, set := range c.lazySets {
+		pkg := set.Summary.pkg()
+		refs, _ := rules.Get(pkg)
+		rules.Put(pkg, append(refs, set.Summary.Head.Ref().GroundPrefix()))
 	}
 
 	return rules
@@ -3096,6 +3210,18 @@ func rewriteTemplateStringTerm(tsr *templateStringRewriter, globals VarSet, t *T
 
 type builtinLocator func(Ref) *Builtin
 
+// templateStringExprName names a non-term expression found in a template-string,
+// using the Rego keyword for the logical operators that can reach the compiler.
+func templateStringExprName(terms any) string {
+	switch terms.(type) {
+	case *LogicalOr:
+		return "or"
+	case *LogicalAnd:
+		return "and"
+	}
+	return TypeName(terms)
+}
+
 func rewriteTemplateString(tsr *templateStringRewriter, safe VarSet, loc *Location, ts *TemplateString) (Call, Errors) {
 	if !tsr.capsSupport {
 		return nil, Errors{NewError(CompileErr, loc, "template-strings are not supported")}
@@ -3131,7 +3257,7 @@ func rewriteTemplateString(tsr *templateStringRewriter, safe VarSet, loc *Locati
 						errs = append(errs, NewError(
 							CompileErr,
 							p.Location,
-							"unexpected template-string expression type: %T", p.Terms))
+							"unexpected '%s' in template-string expression", templateStringExprName(p.Terms)))
 						continue
 					}
 				}
@@ -4204,6 +4330,7 @@ func (c *Compiler) setRuleTree() {
 		}
 		return false
 	})
+	c.addLazySets()
 }
 
 // defaultBuiltins is the built-in function state Compiler.init sets up for a
@@ -4232,6 +4359,7 @@ func (c *Compiler) setGraph() {
 		return c.GetRulesDynamicWithOpts(r, RulesOptions{IncludeHiddenModules: true})
 	}
 	c.Graph = NewGraph(c.Modules, list)
+	c.addLazyDependencies()
 }
 
 type queryCompiler struct {
@@ -4240,6 +4368,7 @@ type queryCompiler struct {
 	typeEnv               *TypeEnv
 	rewritten             map[Var]Var
 	refSubjects           map[Var]Value
+	dedupedRefs           map[*Expr][]Ref
 	after                 map[string][]QueryCompilerStageDefinition
 	unsafeBuiltins        map[string]struct{}
 	comprehensionIndices  map[*Term]*ComprehensionIndex
@@ -4349,6 +4478,9 @@ func (qc *queryCompiler) Compile(query Body) (Body, error) {
 	}
 
 	qctx := qc.qctx.Copy()
+	defer func() {
+		qc.dedupedRefs = nil
+	}()
 
 	for _, s := range stages {
 		var err error
@@ -4426,6 +4558,7 @@ func (qc *queryCompiler) rewriteDynamicTerms(_ *QueryContext, body Body) (Body, 
 	f := newEqualityFactory(gen)
 	body = rewriteDynamics(f, body)
 	qc.refSubjects = mergeRefSubjects(qc.refSubjects, gen.subjects)
+	qc.dedupedRefs = gen.dedupedRefs
 	return body, nil
 }
 
@@ -4503,8 +4636,11 @@ func (qc *queryCompiler) checkTypes(_ *QueryContext, body Body) (Body, error) {
 		WithSchemaSet(qc.compiler.schemaSet).
 		WithInputType(qc.compiler.inputType).
 		WithDependentsResolver(qc.compiler.dependentRuleRefs).
-		WithVarRewriter(rewriteRefErrVars(qc.refSubjects, qc.rewritten, qc.compiler.RewrittenVars))
+		WithVarRewriter(rewriteRefErrVars(qc.refSubjects, qc.rewritten, qc.compiler.RewrittenVars)).
+		WithDedupedRefs(qc.dedupedRefs)
 	qc.typeEnv, errs = checker.CheckBody(qc.compiler.TypeEnv, body)
+	checker.WithDedupedRefs(nil)
+	qc.dedupedRefs = nil
 	if len(errs) > 0 {
 		return nil, errs
 	}
@@ -6183,12 +6319,32 @@ func reorderBodyForSafety(builtins map[string]*Builtin, arity func(Ref) int, glo
 
 	reordered := make(Body, 0, len(body))
 	output := NewVarSet()
+
+	// Closures only make an expression unsafe through body vars that are not
+	// globals. We collect those once per expression, as they don't change while
+	// we reorder. When there are none, we skip walking the closures entirely.
 	unsVis := varVisitorPool.Get()
+	var closed []VarSet
+	if local := bodyVars.Diff(globals); len(local) > 0 {
+		closed = make([]VarSet, len(body))
+		for i, e := range body {
+			unsafeVarsInClosures(e, unsVis)
+			if vs := unsVis.Vars(); len(vs) > 0 {
+				closed[i] = vs.Intersect(local)
+			}
+			unsVis.Clear()
+		}
+	}
+
+	// ob holds the outputs of the reordered body that are not safe yet. It
+	// only changes when we append to the reordered body, so we compute it on
+	// first use and reuse it until then.
+	var ob VarSet
 
 	for {
 		n := len(reordered)
 
-		for _, e := range body {
+		for i, e := range body {
 			if reordered.Contains(e) {
 				continue
 			}
@@ -6197,17 +6353,25 @@ func reorderBodyForSafety(builtins map[string]*Builtin, arity func(Ref) int, glo
 
 			// check closures: is this expression closing over variables that
 			// haven't been made safe by what's already included in `reordered`?
-			unsafeVarsInClosures(e, unsVis)
-			cv := unsVis.Vars().Intersect(bodyVars).Diff(globals)
-			unsVis.Clear()
+			var cv VarSet
+			if closed != nil {
+				cv = closed[i]
+			}
 
-			// ob is the expensive part of this loop, and an empty cv makes the
-			// comparisons below hold whatever it is.
 			if len(cv) > 0 {
-				ob := outputVarsForBody(reordered, arity, safe, vis)
+				// ob holds no safe vars, so it can only remove the vars of cv
+				// that are not safe yet. When there are none, we skip it.
+				var uv VarSet
+				if cv.DiffCount(safe) > 0 {
+					if ob == nil {
+						ob = outputVarsForBody(reordered, arity, safe, vis)
+					}
+					uv = cv.Diff(ob)
+				} else {
+					uv = cv.Copy()
+				}
 
-				if cv.DiffCount(ob) > 0 {
-					uv := cv.Diff(ob)
+				if len(uv) > 0 {
 					if uv.Equal(ovs) { // special case "closure-self"
 						continue
 					}
@@ -6226,6 +6390,7 @@ func reorderBodyForSafety(builtins map[string]*Builtin, arity func(Ref) int, glo
 				delete(unsafe, e)
 				reordered.Append(e)
 				safe.Update(ovs) // this expression's outputs are safe
+				ob = nil
 			}
 		}
 
@@ -6633,22 +6798,29 @@ func outputVarsForExprEq(expr *Expr, safe VarSet, output VarSet) VarSet {
 	// Clear the shared buffer before use. Callers of outputVarsForExpr reuse the
 	// same VarSet across candidate expressions in a single reorderBodyForSafety
 	// pass. Without this, leftover bindings from an earlier (not-yet-schedulable)
-	// call expression can leak into Unify() via the safe basis and incorrectly
-	// mark an equality as grounded. See issue #8302.
+	// call expression can leak into the unify basis (output is its added layer)
+	// and incorrectly mark an equality as grounded. See issue #8302.
 	clear(output)
 
 	output = outputVarsForTerms(expr, safe, output)
-	output.Update(safe)
+
+	// We unify against a view of safe plus output, so the cost doesn't grow
+	// with the size of safe.
+	basis := safeVarsView{base: safe, added: output}
 	if expr.fromAssignment {
-		// The LHS of `:=` is a pure output; excluding it from the safe basis
+		// The LHS of `:=` is a pure output. Excluding it from the safe basis
 		// stops the RHS being made safe by unifying backwards through the LHS.
-		// See issue #3546.
+		// See issue #3546. We delete the LHS vars from output and mask them in
+		// safe through the view.
+		lhs := VarSet{}
 		WalkVars(expr.Operand(0), func(v Var) bool {
+			lhs.Add(v)
 			delete(output, v)
 			return false
 		})
+		basis.excluded = lhs
 	}
-	output.Update(Unify(output, expr.Operand(0), expr.Operand(1)))
+	output.Update(unifyView(basis, expr.Operand(0), expr.Operand(1)))
 
 	diff := output.Diff(safe)
 
@@ -6677,16 +6849,12 @@ func outputVarsForExprCall(expr *Expr, arity int, safe VarSet, terms []*Term, vi
 	vis = ClearOrNewVarVisitor(vis).WithParams(params)
 	vis.WalkArgs(Args(terms[:numInputTerms]))
 
-	unsafe := vis.Vars()
-	for i := range output {
-		delete(unsafe, i)
-	}
-	for i := range safe {
-		delete(unsafe, i)
-	}
-
-	if len(unsafe) > 0 {
-		return VarSet{}
+	// We return no outputs unless every input var is safe or bound by a ref in
+	// expr.
+	for v := range vis.Vars() {
+		if !safe.Contains(v) && !output.Contains(v) {
+			return VarSet{}
+		}
 	}
 
 	vis = vis.Clear().WithParams(params)
@@ -6704,7 +6872,7 @@ func outputVarsForTerms(expr any, safe, output VarSet) VarSet {
 		case *SetComprehension, *ArrayComprehension, *ObjectComprehension, *TemplateString:
 			return true
 		case Ref:
-			if !isRefSafe(r, safe) {
+			if !isRefSafe(r, safeVarsView{base: safe}) {
 				return true
 			}
 			if !r.IsGround() {
@@ -6745,6 +6913,11 @@ type localVarGenerator struct {
 	// so errors can render the original expression (e.g. [1, 2][i] instead of
 	// __local0__[i], or p[input.x] instead of p[__local0__]). Populated lazily.
 	subjects map[Var]Value
+
+	// dedupedRefs maps an expression to ground refs whose hoisted binding was
+	// reused in RewriteDynamicTerms, so CheckTypes still checks each occurrence.
+	// Populated lazily and cleared after CheckTypes.
+	dedupedRefs map[*Expr][]Ref
 }
 
 // recordSubject records that local stands in for value. The value is copied, as
@@ -6772,6 +6945,13 @@ func (l *localVarGenerator) putSubject(local Var, value Value) {
 		l.subjects = map[Var]Value{}
 	}
 	l.subjects[local] = value
+}
+
+func (l *localVarGenerator) recordDedupedRef(expr *Expr, ref Ref) {
+	if l.dedupedRefs == nil {
+		l.dedupedRefs = map[*Expr][]Ref{}
+	}
+	l.dedupedRefs[expr] = append(l.dedupedRefs[expr], ref)
 }
 
 func newLocalVarGeneratorForModuleSet(sorted []string, modules map[string]*Module) *localVarGenerator {
@@ -7342,6 +7522,44 @@ func rewriteDynamicsShallow(original *Expr, f *equalityFactory, term *Term, resu
 	return result, term
 }
 
+type dynamicRefEntry struct {
+	hash  int
+	ref   Ref
+	local Var
+}
+
+type dynamicRefCache struct {
+	// Keep small bodies on the stack. Appending to a slice backed by
+	// inline would cause the backing array to escape.
+	inline   [4]dynamicRefEntry
+	n        int
+	overflow []dynamicRefEntry
+}
+
+func (c *dynamicRefCache) lookup(ref Ref, hash int) (Var, bool) {
+	for _, entry := range c.inline[:c.n] {
+		if entry.hash == hash && entry.ref.Equal(ref) {
+			return entry.local, true
+		}
+	}
+	for _, entry := range c.overflow {
+		if entry.hash == hash && entry.ref.Equal(ref) {
+			return entry.local, true
+		}
+	}
+	return "", false
+}
+
+func (c *dynamicRefCache) add(ref Ref, hash int, local Var) {
+	entry := dynamicRefEntry{hash: hash, ref: ref, local: local}
+	if c.n < len(c.inline) {
+		c.inline[c.n] = entry
+		c.n++
+		return
+	}
+	c.overflow = append(c.overflow, entry)
+}
+
 // rewriteDynamics will rewrite the body so that dynamic terms (i.e., refs and
 // comprehensions) are bound to vars earlier in the query. This translation
 // results in eager evaluation.
@@ -7354,49 +7572,53 @@ func rewriteDynamicsShallow(original *Expr, f *equalityFactory, term *Term, resu
 //
 // __local0__ = data.bar; foo(__local0__) = 1
 func rewriteDynamics(f *equalityFactory, body Body) Body {
+	cache := &dynamicRefCache{}
 	result := make(Body, 0, len(body))
 	for _, expr := range body {
 		switch {
 		case expr.IsEquality():
-			result = rewriteDynamicsEqExpr(f, expr, result)
+			result = rewriteDynamicsEqExpr(f, cache, expr, result)
 		case expr.IsCall():
-			result = rewriteDynamicsCallExpr(f, expr, result)
+			result = rewriteDynamicsCallExpr(f, cache, expr, result)
 		case expr.IsEvery():
-			result = rewriteDynamicsEveryExpr(f, expr, result)
+			result = rewriteDynamicsEveryExpr(f, cache, expr, result)
 		case expr.IsNot():
 			result = rewriteDynamicsNotExpr(f, expr, result)
 		case expr.IsAnd(), expr.IsOr():
 			result = rewriteDynamicsLogicalExpr(f, expr, result)
 		default:
-			result = rewriteDynamicsTermExpr(f, expr, result)
+			result = rewriteDynamicsTermExpr(f, cache, expr, result)
 		}
 	}
 	return result
 }
 
-func rewriteDynamicsEqExpr(f *equalityFactory, expr *Expr, result Body) Body {
+func rewriteDynamicsEqExpr(f *equalityFactory, cache *dynamicRefCache, expr *Expr, result Body) Body {
 	if !validEqAssignArgCount(expr) {
 		return appendToBody(result, expr)
 	}
 	terms := expr.Terms.([]*Term)
-	result, terms[1] = rewriteDynamicsInTerm(expr, f, terms[1], result)
-	result, terms[2] = rewriteDynamicsInTerm(expr, f, terms[2], result)
+	result, terms[1] = rewriteDynamicsInTerm(expr, f, cache, terms[1], result)
+	result, terms[2] = rewriteDynamicsInTerm(expr, f, cache, terms[2], result)
 	result.Append(expr)
 	return result
 }
 
-func rewriteDynamicsCallExpr(f *equalityFactory, expr *Expr, result Body) Body {
+func rewriteDynamicsCallExpr(f *equalityFactory, cache *dynamicRefCache, expr *Expr, result Body) Body {
 	terms := expr.Terms.([]*Term)
 	for i := 1; i < len(terms); i++ {
-		result, terms[i] = rewriteDynamicsOne(expr, f, terms[i], result)
+		if isRewriteLeaf(terms[i]) {
+			continue
+		}
+		result, terms[i] = rewriteDynamicsOne(expr, f, cache, terms[i], result)
 	}
 	result.Append(expr)
 	return result
 }
 
-func rewriteDynamicsEveryExpr(f *equalityFactory, expr *Expr, result Body) Body {
+func rewriteDynamicsEveryExpr(f *equalityFactory, cache *dynamicRefCache, expr *Expr, result Body) Body {
 	ev := expr.Terms.(*Every)
-	result, ev.Domain = rewriteDynamicsOne(expr, f, ev.Domain, result)
+	result, ev.Domain = rewriteDynamicsOne(expr, f, cache, ev.Domain, result)
 	ev.Body = rewriteDynamics(f, ev.Body)
 	result.Append(expr)
 	return result
@@ -7422,18 +7644,18 @@ func rewriteDynamicsLogicalExpr(f *equalityFactory, expr *Expr, result Body) Bod
 	return result
 }
 
-func rewriteDynamicsTermExpr(f *equalityFactory, expr *Expr, result Body) Body {
+func rewriteDynamicsTermExpr(f *equalityFactory, cache *dynamicRefCache, expr *Expr, result Body) Body {
 	term := expr.Terms.(*Term)
-	result, expr.Terms = rewriteDynamicsInTerm(expr, f, term, result)
+	result, expr.Terms = rewriteDynamicsInTerm(expr, f, cache, term, result)
 	result.Append(expr)
 	return result
 }
 
-func rewriteDynamicsInTerm(original *Expr, f *equalityFactory, term *Term, result Body) (Body, *Term) {
+func rewriteDynamicsInTerm(original *Expr, f *equalityFactory, cache *dynamicRefCache, term *Term, result Body) (Body, *Term) {
 	switch v := term.Value.(type) {
 	case Ref:
 		for i := 1; i < len(v); i++ {
-			result, v[i] = rewriteDynamicsOne(original, f, v[i], result)
+			result, v[i] = rewriteDynamicsOne(original, f, cache, v[i], result)
 		}
 	case *ArrayComprehension:
 		v.Body = rewriteDynamics(f, v.Body)
@@ -7444,27 +7666,56 @@ func rewriteDynamicsInTerm(original *Expr, f *equalityFactory, term *Term, resul
 	case *Not:
 		v.Body = rewriteDynamics(f, v.Body)
 	default:
-		result, term = rewriteDynamicsOne(original, f, term, result)
+		result, term = rewriteDynamicsOne(original, f, cache, term, result)
 	}
 	return result, term
 }
 
-func rewriteDynamicsOne(original *Expr, f *equalityFactory, term *Term, result Body) (Body, *Term) {
+// Variables and scalars need neither recursive rewriting nor a write back.
+func isRewriteLeaf(term *Term) bool {
+	switch term.Value.(type) {
+	case Var, String, Number, Boolean, Null:
+		return true
+	}
+	return false
+}
+
+func rewriteDynamicsOne(original *Expr, f *equalityFactory, cache *dynamicRefCache, term *Term, result Body) (Body, *Term) {
 	switch v := term.Value.(type) {
 	case Ref:
 		for i := 1; i < len(v); i++ {
-			result, v[i] = rewriteDynamicsOne(original, f, v[i], result)
+			if isRewriteLeaf(v[i]) {
+				continue
+			}
+			result, v[i] = rewriteDynamicsOne(original, f, cache, v[i], result)
+		}
+		canCache := len(original.With) == 0 && !original.Negated && len(v) > 0
+		var refHash int
+		if canCache {
+			head, ok := v[0].Value.(Var)
+			canCache = ok && isRootDocument(head) && v.IsGround()
+		}
+		if canCache {
+			refHash = v.Hash()
+			if local, ok := cache.lookup(v, refHash); ok {
+				f.gen.recordDedupedRef(original, v)
+				return result, VarTerm(string(local)).SetLocation(term.Location)
+			}
 		}
 		generated := f.Generate(term)
 		generated.With = original.With
 		result.Append(generated)
 		connectGeneratedExprs(original, generated)
-		f.gen.recordSubjectNoCopy(generated.Operand(0).Value.(Var), term)
+		local := generated.Operand(0).Value.(Var)
+		f.gen.recordSubjectNoCopy(local, term)
+		if canCache {
+			cache.add(v, refHash, local)
+		}
 		return result, result[len(result)-1].Operand(0)
 	case *Array:
 		for i := range v.Len() {
 			var t *Term
-			result, t = rewriteDynamicsOne(original, f, v.Elem(i), result)
+			result, t = rewriteDynamicsOne(original, f, cache, v.Elem(i), result)
 			v.set(i, t)
 		}
 		return result, term
@@ -7472,8 +7723,8 @@ func rewriteDynamicsOne(original *Expr, f *equalityFactory, term *Term, result B
 		pairs := make([][2]*Term, v.Len())
 		for j, elem := range v.sortedKeys() {
 			var key, value *Term
-			result, key = rewriteDynamicsOne(original, f, elem.key, result)
-			result, value = rewriteDynamicsOne(original, f, elem.value, result)
+			result, key = rewriteDynamicsOne(original, f, cache, elem.key, result)
+			result, value = rewriteDynamicsOne(original, f, cache, elem.value, result)
 			pairs[j] = [2]*Term{key, value}
 		}
 		return result, ObjectTerm(pairs...).SetLocation(term.Location)
@@ -7481,7 +7732,7 @@ func rewriteDynamicsOne(original *Expr, f *equalityFactory, term *Term, result B
 		terms := make([]*Term, 0, v.Len())
 		for _, term := range v.Slice() {
 			var rw *Term
-			result, rw = rewriteDynamicsOne(original, f, term, result)
+			result, rw = rewriteDynamicsOne(original, f, cache, term, result)
 			terms = append(terms, rw)
 		}
 		return result, SetTerm(terms...).SetLocation(term.Location)
@@ -8784,7 +9035,7 @@ func safetyErrorSlice(unsafe unsafeVars, rewritten map[Var]Var, scope string) (r
 			if hasNonAssignmentLHS && (assignmentLHS.Contains(v) || assignmentLHS.Contains(pair.Var)) {
 				continue
 			}
-			if _, ok := allFutureKeywords[string(v)]; ok {
+			if keyword.FutureBits.Has(keyword.Named(v)) {
 				result = append(result, NewError(UnsafeVarErr, pair.Loc,
 					"var %[1]v is unsafe%[2]v (hint: `import future.keywords.%[1]v` to import a future keyword)", v, scope))
 				continue

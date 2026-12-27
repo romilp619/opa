@@ -2,6 +2,8 @@ package ast
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/open-policy-agent/opa/v1/util"
@@ -37,17 +39,23 @@ func (term *Term) StringLength() int {
 func (str String) StringLength() int {
 	n := 2 // surrounding quotes
 	bs := util.StringToByteSlice(str)
+	// Must match appendEscapedString.
 	for i := 0; i < len(bs); {
+		if c := bs[i]; c < utf8.RuneSelf {
+			n += int(asciiEscapedLen[c])
+			i++
+			continue
+		}
 		r, size := utf8.DecodeRune(bs[i:])
-		switch r {
-		case '\\', '"', '\b', '\f', '\n', '\r', '\t':
-			n += 2 // escaped backslash, quote or control character
+		switch {
+		case size == 1 && r == utf8.RuneError:
+			n += 4 // invalid UTF-8 byte, written as \xNN
+		case strconv.IsPrint(r):
+			n += size // normal rune
+		case r < 0x10000:
+			n += 6 // \uXXXX
 		default:
-			if r < 0x20 {
-				n += 6 // unicode escape for other control characters
-			} else {
-				n += size // normal rune
-			}
+			n += 12 // surrogate pair \uXXXX\uXXXX
 		}
 		i += size
 	}
@@ -107,7 +115,7 @@ func (ts *TemplateString) StringLength() (n int) {
 			n += 2 + x.StringLength() // for {}
 		case *Term:
 			if s, ok := x.Value.(String); ok {
-				n += len(s) + countUnescapedLeftCurly(string(s))
+				n += s.StringLength() - 2 + strings.Count(string(s), "{") // no surrounding quotes
 			} else {
 				n += x.StringLength()
 			}

@@ -16,9 +16,11 @@ import (
 	internal_tracing "github.com/open-policy-agent/opa/internal/distributedtracing"
 	"github.com/open-policy-agent/opa/internal/storage/mock"
 	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/hooks"
 	"github.com/open-policy-agent/opa/v1/logging"
 	"github.com/open-policy-agent/opa/v1/logging/test"
 	"github.com/open-policy-agent/opa/v1/plugins/rest"
+	"github.com/open-policy-agent/opa/v1/storage"
 	inmem "github.com/open-policy-agent/opa/v1/storage/inmem/test"
 	"github.com/open-policy-agent/opa/v1/topdown/cache"
 	prom "github.com/prometheus/client_golang/prometheus"
@@ -217,6 +219,64 @@ func TestPluginManagerLazyInitBeforePluginStart(t *testing.T) {
 	if !mock.Started {
 		t.Fatal("expected plugin to be started")
 	}
+}
+
+func TestManagerCompilerAllowFilesystem(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("default refuses file schema refs", func(t *testing.T) {
+		m, err := New([]byte{}, "test", inmem.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		caps := m.GetCompiler().Capabilities()
+		if caps == nil {
+			t.Fatal("expected the compiler to carry capabilities")
+		}
+		if caps.AllowFilesystem {
+			t.Fatal("expected allow_filesystem to be off")
+		}
+	})
+
+	t.Run("capabilities opt in", func(t *testing.T) {
+		caps := ast.CapabilitiesForThisVersion()
+		caps.AllowFilesystem = true
+		m, err := New([]byte{}, "test", inmem.New(), WithParserOptions(ast.ParserOptions{
+			RegoVersion:  ast.DefaultRegoVersion,
+			Capabilities: caps,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.GetCompiler().Capabilities(); got == nil || !got.AllowFilesystem {
+			t.Fatalf("expected allow_filesystem after init, got %#v", got)
+		}
+
+		// A policy write recompiles from the store. The opt-in has to survive that.
+		before := m.GetCompiler()
+		err = storage.Txn(ctx, m.Store, storage.WriteParams, func(txn storage.Transaction) error {
+			return m.Store.UpsertPolicy(ctx, txn, "p.rego", []byte("package p\n"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := m.GetCompiler()
+		if after == before {
+			t.Fatal("expected policy reload to install a new compiler")
+		}
+		if got := after.Capabilities(); got == nil || !got.AllowFilesystem {
+			t.Fatalf("expected allow_filesystem after policy reload, got %#v", got)
+		}
+		if _, ok := after.Modules["p.rego"]; !ok {
+			t.Fatal("expected the reloaded compiler to include p.rego")
+		}
+	})
 }
 
 func TestPluginManagerInitBeforePluginStart(t *testing.T) {
@@ -440,6 +500,55 @@ func TestPluginManagerPrometheusRegister(t *testing.T) {
 	}
 	if !register.Collectors[counter] {
 		t.Fatal("Counter metric was not registered on prometheus")
+	}
+}
+
+type managerHook struct {
+	collector prom.Collector
+	err       error
+}
+
+func (h *managerHook) OnManagerInit(_ context.Context, m *Manager) error {
+	if h.err != nil {
+		return h.err
+	}
+	return m.PrometheusRegister().Register(h.collector)
+}
+
+func TestManagerHook(t *testing.T) {
+	t.Run("registers", func(t *testing.T) {
+		register := prometheusRegisterMock{Collectors: map[prom.Collector]bool{}}
+		h := &managerHook{collector: prom.NewCounter(prom.CounterOpts{Name: "hook_counter"})}
+		m, err := New([]byte(`{}`), "", inmem.New(), WithPrometheusRegister(register), WithHooks(hooks.New(h)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Init(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !register.Collectors[h.collector] {
+			t.Fatal("hook's collector was not registered")
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		h := &managerHook{err: errors.New("boom")}
+		m, err := New([]byte(`{}`), "", inmem.New(), WithHooks(hooks.New(h)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Init(t.Context()); err == nil || err.Error() != "boom" {
+			t.Fatalf("got error %v, want boom", err)
+		}
+	})
+}
+
+func TestValidateHooks(t *testing.T) {
+	if err := ValidateHooks(hooks.New(&managerHook{})); err != nil {
+		t.Errorf("ManagerHook: %v", err)
+	}
+	if err := ValidateHooks(hooks.New(struct{}{})); err == nil {
+		t.Error("unknown hook: want error")
 	}
 }
 

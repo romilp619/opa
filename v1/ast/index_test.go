@@ -193,7 +193,7 @@ func TestBaseDocEqIndexing(t *testing.T) {
 		input.x = 3
 		input.y = 4
 	}
-		
+
 
 	scalars if {
 		input.x = 0
@@ -333,6 +333,21 @@ func TestBaseDocEqIndexing(t *testing.T) {
 		input.x = x
 		glob.match("bar/*", ["/"], x)
 	}
+
+	glob_match_escaped_value if {
+		input.x = x
+		glob.match("*.exe", ["/", "."], x)
+	}
+
+	glob_match_escaped_pattern if {
+		input.x = x
+		glob.match("*.evil\\.com", [], x)
+	}
+
+	glob_match_escaped_wildcard if {
+		input.x = x
+		glob.match("a.\\*", ["."], x)
+	}
 	`)
 
 	// What `some x in <literal>` compiles to: the literal bound to a local, and
@@ -418,6 +433,19 @@ func TestBaseDocEqIndexing(t *testing.T) {
 
 	element_lookup_literal contains 1 if { c = {"g1", "g2"}; g = c[k]; s = input.subjects[i]; data.groups[g].members[s] }
 	element_lookup_literal contains 2 if { c = {"g3"}; g = c[k]; s = input.subjects[i]; data.groups[g].members[s] }
+
+	element_in contains 1 if { s = input.subjects[i]; s in {"admin", "ops"} }
+	element_in contains 2 if { s = input.subjects[i]; s in ["root"] }
+
+	element_in_non_scalar contains 1 if { s = input.subjects[i]; s in {"admin", ["ops"]} }
+	element_in_non_scalar contains 2 if { s = input.subjects[i]; s in ["root"] }
+
+	element_in_same_key contains 1 if { s = input.subjects[i]; s in {"admin"}; t = input.requests[i]; t in {"docs"} }
+	`, opts)
+	lookupKeyMod := MustParseModuleWithOpts(`package test
+
+	number_key contains 1 if { data.roles[input.id] }
+	number_key contains 2 if { input.other }
 	`, opts)
 	elementData := `{
 		"roles": {"bob": ["admin", "dev"]},
@@ -735,6 +763,40 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			ruleset:    "glob_match",
 			input:      `{"x": [0]}`,
 			expectedRS: []string{},
+		},
+		{
+			// A backslash in the value escapes nothing: "setup\.exe" splits
+			// into ["setup\", "exe"], and the rule matches.
+			note:    "glob.match - value with an escaped delimiter",
+			ruleset: "glob_match_escaped_value",
+			input:   `{"x": "setup\\.exe"}`,
+			expectedRS: []string{
+				`glob_match_escaped_value if { input.x = x; glob.match("*.exe", ["/", "."], x) }`,
+			},
+		},
+		{
+			note:       "glob.match - value with a backslash, no match",
+			ruleset:    "glob_match_escaped_value",
+			input:      `{"x": "setup\\.png"}`,
+			expectedRS: []string{},
+		},
+		{
+			// The escaped delimiter hides a segment boundary the value split cannot
+			// see, so the pattern is not used for indexing and the rule is always returned.
+			note:    "glob.match - pattern with an escaped delimiter",
+			ruleset: "glob_match_escaped_pattern",
+			input:   `{"x": "www.evil.com"}`,
+			expectedRS: []string{
+				`glob_match_escaped_pattern if { input.x = x; glob.match("*.evil\\.com", [], x) }`,
+			},
+		},
+		{
+			note:    "glob.match - pattern with an escaped wildcard",
+			ruleset: "glob_match_escaped_wildcard",
+			input:   `{"x": "a.*"}`,
+			expectedRS: []string{
+				`glob_match_escaped_wildcard if { input.x = x; glob.match("a.\\*", ["."], x) }`,
+			},
 		},
 		{
 			note: "glob.match: do not index captured output",
@@ -1876,6 +1938,38 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			expectedRS: RuleSet{literalMod.Rules[25]},
 		},
 		{
+			note:       "collection key: a number addresses the string key of the same text",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 123}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: RuleSet{lookupKeyMod.Rules[0]},
+		},
+		{
+			note:       "collection key: a decimal number as the store read forms it",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 1.5}`,
+			data:       `{"roles": {"1.5": true}}`,
+			expectedRS: RuleSet{lookupKeyMod.Rules[0]},
+		},
+		{
+			note:       "collection key: number key absent",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": 124}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: []string{},
+		},
+		{
+			note:       "collection key: a boolean addresses nothing",
+			module:     lookupKeyMod,
+			ruleset:    "number_key",
+			input:      `{"id": true}`,
+			data:       `{"roles": {"123": true}}`,
+			expectedRS: []string{},
+		},
+		{
 			note:       "element: compared to a scalar",
 			module:     elementMod,
 			ruleset:    "element_eq",
@@ -2004,6 +2098,63 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			data:       elementData,
 			expectedRS: RuleSet{elementMod.Rules[16]},
 		},
+		{
+			note:       "element: in a literal",
+			module:     elementMod,
+			ruleset:    "element_in",
+			input:      `{"subjects": ["bob", "ops"]}`,
+			data:       elementData,
+			expectedRS: RuleSet{elementMod.Rules[18]},
+		},
+		{
+			note:       "element: in a literal, none in it",
+			module:     elementMod,
+			ruleset:    "element_in",
+			input:      `{"subjects": ["bob"]}`,
+			data:       elementData,
+			expectedRS: RuleSet{},
+		},
+		{
+			note:       "element: in a literal, of an object's values",
+			module:     elementMod,
+			ruleset:    "element_in",
+			input:      `{"subjects": {"a": "root"}}`,
+			data:       elementData,
+			expectedRS: RuleSet{elementMod.Rules[19]},
+		},
+		{
+			note:       "element: in a literal holding a non-scalar",
+			module:     elementMod,
+			ruleset:    "element_in_non_scalar",
+			input:      `{"subjects": [["ops"]]}`,
+			data:       elementData,
+			expectedRS: RuleSet{elementMod.Rules[20]},
+		},
+		{
+			note:       "element: in literals, at one key of two collections",
+			module:     elementMod,
+			ruleset:    "element_in_same_key",
+			input:      `{"subjects": ["admin"], "requests": ["docs"]}`,
+			data:       elementData,
+			expectedRS: RuleSet{elementMod.Rules[22]},
+		},
+		{
+			// The index does not relate the keys: evaluation rejects this one.
+			note:       "element: in literals, at different keys of two collections",
+			module:     elementMod,
+			ruleset:    "element_in_same_key",
+			input:      `{"subjects": ["admin", "x"], "requests": ["x", "docs"]}`,
+			data:       elementData,
+			expectedRS: RuleSet{elementMod.Rules[22]},
+		},
+		{
+			note:       "element: in literals, one collection without its value",
+			module:     elementMod,
+			ruleset:    "element_in_same_key",
+			input:      `{"subjects": ["admin"], "requests": ["x"]}`,
+			data:       elementData,
+			expectedRS: RuleSet{},
+		},
 	}
 
 	for _, tc := range tests {
@@ -2075,6 +2226,7 @@ func TestBaseDocEqIndexing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Unexpected error during index lookup: %v", err)
 			}
+			assertLazyAgrees(t, isVirtual, rules, false, testResolver{input: input, data: data, unknownRefs: unknownRefs, args: tc.args}, result)
 
 			if tc.checkResult != nil {
 				tc.checkResult(t, result)
@@ -2244,7 +2396,7 @@ func TestProjectionInsert(t *testing.T) {
 	}
 }
 
-func TestSplitStringEscaped(t *testing.T) {
+func TestSplitString(t *testing.T) {
 	tests := []struct {
 		input  string
 		delims string
@@ -2263,7 +2415,7 @@ func TestSplitStringEscaped(t *testing.T) {
 		{
 			input:  `foo\:bar`,
 			delims: ":",
-			exp:    []string{`foo\:bar`},
+			exp:    []string{`foo\`, "bar"},
 		},
 		{
 			input:  "foo::bar",
@@ -2279,7 +2431,7 @@ func TestSplitStringEscaped(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.input, func(t *testing.T) {
-			result := splitStringEscaped(tc.input, tc.delims)
+			result := splitString(tc.input, tc.delims)
 			if len(result) != len(tc.exp) {
 				t.Fatalf("Expected %v but got %v", tc.exp, result)
 			}
@@ -2524,6 +2676,23 @@ r = 3 if {
 			expectedRS: []string{
 				`r = 3 { input.y = 2 }`,
 				`r { input.x = 1 }`,
+			},
+		},
+		{
+			note:            "no early exit: partial object rules, indexing disabled",
+			disableIndexing: true,
+			expectedEE:      false,
+			module: module(`package test
+r[k] = 1 if {
+	k := "x"
+}
+r[k] = 2 if {
+	k := "x"
+}`),
+			input: `{}`,
+			expectedRS: []string{
+				`r[k] = 1 { k := "x" }`,
+				`r[k] = 2 { k := "x" }`,
 			},
 		},
 		{
@@ -2829,6 +2998,7 @@ r = local0 if {
 			if err != nil {
 				t.Fatalf("Unexpected error during index lookup: %v", err)
 			}
+			assertLazyAgrees(t, func(Ref) bool { return false }, rules, tc.disableIndexing, testResolver{input: input, unknownRefs: unknownRefs}, result)
 
 			if tc.expectedRS != nil && !NewRuleSet(result.Rules...).Equal(expectedRS) {
 				t.Errorf("Expected ruleset %v but got: %v", expectedRS, result.Rules)

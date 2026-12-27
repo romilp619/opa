@@ -21,6 +21,7 @@ import (
 	"github.com/open-policy-agent/opa/internal/future"
 	"github.com/open-policy-agent/opa/internal/planner"
 	"github.com/open-policy-agent/opa/internal/rego/opa"
+	"github.com/open-policy-agent/opa/internal/unknowns"
 	"github.com/open-policy-agent/opa/internal/wasm/encoding"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/bundle"
@@ -736,6 +737,7 @@ type Rego struct {
 	bundlePaths                 []string
 	bundles                     map[string]*bundle.Bundle
 	skipBundleVerification      bool
+	bundleVerificationConfig    *bundle.VerificationConfig
 	bundleActivationPlugin      string
 	enableBundleLazyLoadingMode bool
 	interQueryBuiltinCache      cache.InterQueryCache
@@ -1298,6 +1300,16 @@ func UnsafeBuiltins(unsafeBuiltins map[string]struct{}) func(r *Rego) {
 func SkipBundleVerification(yes bool) func(r *Rego) {
 	return func(r *Rego) {
 		r.skipBundleVerification = yes
+	}
+}
+
+// BundleVerificationConfig sets the key configuration used to verify signed
+// bundles loaded with LoadBundle. A bundle that is unsigned, or whose signature
+// does not verify with these keys, fails to load. It has no effect when
+// SkipBundleVerification(true) is also given.
+func BundleVerificationConfig(config *bundle.VerificationConfig) func(r *Rego) {
+	return func(r *Rego) {
+		r.bundleVerificationConfig = config
 	}
 }
 
@@ -2153,6 +2165,7 @@ func (r *Rego) loadBundles(_ context.Context, _ storage.Transaction, m metrics.M
 			WithProcessAnnotation(true).
 			WithBundleLazyLoadingMode(bundle.HasExtension()).
 			WithSkipBundleVerification(r.skipBundleVerification).
+			WithBundleVerificationConfig(r.bundleVerificationConfig).
 			WithRegoVersion(r.regoVersion).
 			WithCapabilities(r.capabilities).
 			WithFilter(r.filter).
@@ -2642,23 +2655,27 @@ func (r *Rego) partialResult(ctx context.Context, pCfg *PrepareConfig) (PartialR
 }
 
 func (r *Rego) partial(ctx context.Context, ectx *EvalContext) (*PartialQueries, error) {
-	var unknowns []*ast.Term
+	var unknownTerms []*ast.Term
 
 	switch {
 	case ectx.parsedUnknowns != nil:
-		unknowns = ectx.parsedUnknowns
+		unknownTerms = ectx.parsedUnknowns
 	case ectx.unknowns != nil:
-		unknowns = make([]*ast.Term, len(ectx.unknowns))
+		unknownTerms = make([]*ast.Term, len(ectx.unknowns))
 		for i := range ectx.unknowns {
 			var err error
-			unknowns[i], err = ast.ParseTerm(ectx.unknowns[i])
+			unknownTerms[i], err = ast.ParseTerm(ectx.unknowns[i])
 			if err != nil {
 				return nil, err
 			}
 		}
 	default:
 		// Use input document as unknown if caller has not specified any.
-		unknowns = []*ast.Term{ast.NewTerm(ast.InputRootRef)}
+		unknownTerms = []*ast.Term{ast.NewTerm(ast.InputRootRef)}
+	}
+
+	if err := unknowns.Validate(unknownTerms); err != nil {
+		return nil, err
 	}
 
 	q := topdown.NewQuery(ectx.compiledQuery.query).
@@ -2669,7 +2686,7 @@ func (r *Rego) partial(ctx context.Context, ectx *EvalContext) (*PartialQueries,
 		WithBuiltins(r.builtinFuncs).
 		WithMetrics(ectx.metrics).
 		WithInstrumentation(ectx.instrumentation).
-		WithUnknowns(unknowns).
+		WithUnknowns(unknownTerms).
 		WithDisableInlining(ectx.disableInlining).
 		WithNondeterministicBuiltins(ectx.nondeterministicBuiltins).
 		WithRuntime(r.runtime).
@@ -3101,6 +3118,11 @@ func generateJSON(term *ast.Term, ectx *EvalContext) (any, error) {
 }
 
 func (r *Rego) planQuery(queries []ast.Body, evalQueryType queryType) (*ir.Policy, error) {
+	// The planner plans the compiler's modules, which don't hold these rules.
+	if len(r.compiler.LazyRuleSets()) > 0 {
+		return nil, errors.New("cannot plan rule sets read on demand, see ast.Compiler.WithLazyRuleSet")
+	}
+
 	// We sort the list of module names here to ensure a deterministic
 	// output ordering for the planner.
 	modules := make([]*ast.Module, 0, len(r.compiler.Modules))

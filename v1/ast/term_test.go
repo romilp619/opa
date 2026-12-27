@@ -140,6 +140,10 @@ func TestObjectInsertGetLen(t *testing.T) {
 		{[][2]string{{`0`, `value`}, {`1`, `value1`}, {`1`, `value2`}, {`1.5`, `value`}}, map[string]string{`0`: `value`, `1`: `value2`, `1.5`: `value`}},
 		{[][2]string{{`"string"`, `value1`}, {`"string"`, `value2`}}, map[string]string{`"string"`: `value2`}},
 		{[][2]string{{`["other"]`, `value1`}, {`["other"]`, `value2`}}, map[string]string{`["other"]`: `value2`}},
+		{[][2]string{{`0`, `"a"`}, {`false`, `"b"`}, {`0`, `"c"`}}, map[string]string{`0`: `"c"`, `false`: `"b"`}},
+		{[][2]string{{`1`, `"a"`}, {`true`, `"b"`}, {`1`, `"c"`}}, map[string]string{`1`: `"c"`, `true`: `"b"`}},
+		{[][2]string{{`"k"`, `1`}, {`["k"]`, `2`}, {`"k"`, `9`}}, map[string]string{`"k"`: `9`, `["k"]`: `2`}},
+		{[][2]string{{`"k"`, `1`}, {`0`, `"a"`}, {`false`, `"b"`}, {`"k"`, `9`}}, map[string]string{`"k"`: `9`, `0`: `"a"`, `false`: `"b"`}},
 	}
 
 	for _, tc := range tests {
@@ -156,10 +160,16 @@ func TestObjectInsertGetLen(t *testing.T) {
 			t.Errorf("Expected the object to have %v entries", len(tc.expected))
 		}
 
+		want := NewObject()
 		for k, v := range tc.expected {
 			if x := o.Get(MustParseTerm(k)); x == nil || !MustParseTerm(v).Equal(x) {
 				t.Errorf("Expected the object to contain %v", k)
 			}
+			want.Insert(MustParseTerm(k), MustParseTerm(v))
+		}
+
+		if o.Hash() != want.Hash() {
+			t.Errorf("Expected %v to have the same hash as %v", o, want)
 		}
 	}
 }
@@ -541,6 +551,29 @@ func TestIsScalar(t *testing.T) {
 	}
 }
 
+func TestStorageKey(t *testing.T) {
+	tests := []struct {
+		term     string
+		expected string
+		ok       bool
+	}{
+		{`"string"`, "string", true},
+		{"3", "3", true},
+		{"3.14", "3.14", true},
+		{"6e7", "6e7", true},
+		{"false", "", false},
+		{"null", "", false},
+		{"[1,2,3]", "", false},
+		{`{"a": 1}`, "", false},
+	}
+	for _, tc := range tests {
+		term := MustParseTerm(tc.term)
+		if s, ok := StorageKey(term.Value); s != tc.expected || ok != tc.ok {
+			t.Errorf("Expected StorageKey(%v) = %q, %v; got %q, %v", term, tc.expected, tc.ok, s, ok)
+		}
+	}
+}
+
 func TestTermString(t *testing.T) {
 	assertToString(t, Null{}, "null")
 	assertToString(t, Boolean(true), "true")
@@ -574,6 +607,114 @@ func TestTermString(t *testing.T) {
 	assertToString(t, MustParseTerm(`$"foo {bar}"`).Value, `$"foo {bar}"`)
 	assertToString(t, MustParseTerm(`$"foo \{bar}"`).Value, `$"foo \{bar}"`)
 	assertToString(t, MustParseTerm(`$"foo \t\n\{bar}"`).Value, `$"foo \t\n\{bar}"`)
+}
+
+func TestStringStringIsValidRego(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{input: "a\u0007b", want: `"a\u0007b"`},
+		{input: "\u000b", want: `"\u000b"`},
+		{input: "\u0000\u0002\u007f", want: `"\u0000\u0002\u007f"`},
+		{input: "\U000e0001", want: `"\udb40\udc01"`},
+		{input: "\u00a0\u2028", want: `"\u00a0\u2028"`},
+		{input: "\b\f\n\r\t\"\\", want: `"\b\f\n\r\t\"\\"`},
+		{input: "é😀", want: `"é😀"`},
+		{input: "\ufeff\u200b\u202e\u00ad", want: `"\ufeff\u200b\u202e\u00ad"`},
+		{input: "\U0001d173", want: `"\ud834\udd73"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			got := String(tc.input).String()
+			if got != tc.want {
+				t.Fatalf("expected %s, got %s", tc.want, got)
+			}
+
+			if n := String(tc.input).StringLength(); n != len(got) {
+				t.Fatalf("StringLength() = %d, want %d", n, len(got))
+			}
+
+			term, err := ParseTerm(got)
+			if err != nil {
+				t.Fatalf("String() output %s is not valid Rego: %v", got, err)
+			}
+			if term.Value.Compare(String(tc.input)) != 0 {
+				t.Fatalf("String() output %s parses to %v, want %q", got, term.Value, tc.input)
+			}
+		})
+	}
+}
+
+func TestRefStringKeysAreValidRego(t *testing.T) {
+	cases := []struct {
+		key  string
+		want string
+	}{
+		{key: "k\u0007k", want: `input["k\u0007k"]`},
+		{key: "a\"b", want: `input["a\"b"]`},
+		{key: "soft\u00adhyphen", want: `input["soft\u00adhyphen"]`},
+		{key: "\u2028", want: `input["\u2028"]`},
+		{key: "\U000e0001", want: `input["\udb40\udc01"]`},
+		{key: "a b é", want: `input["a b é"]`},
+		{key: "\ufeffbom", want: `input["\ufeffbom"]`},
+		{key: "zw\u200bsp", want: `input["zw\u200bsp"]`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			ref := Ref{VarTerm("input"), StringTerm(tc.key)}
+			got := ref.String()
+			if got != tc.want {
+				t.Fatalf("expected %s, got %s", tc.want, got)
+			}
+
+			if n := ref.StringLength(); n != len(got) {
+				t.Fatalf("StringLength() = %d, want %d", n, len(got))
+			}
+
+			parsed, err := ParseRef(got)
+			if err != nil {
+				t.Fatalf("String() output %s is not valid Rego: %v", got, err)
+			}
+			want := Ref{VarTerm("input"), StringTerm(tc.key)}
+			if !parsed.Equal(want) {
+				t.Fatalf("String() output %s parses to %v, want %v", got, parsed, want)
+			}
+		})
+	}
+}
+
+// Invalid UTF-8 can't be written in a Rego string. String() must not replace
+// it with U+FFFD, which would parse to a different value.
+func TestStringInvalidUTF8(t *testing.T) {
+	cases := []struct {
+		value Value
+		want  string
+	}{
+		{value: String("\xff"), want: `"\xff"`},
+		{value: String("a\xc3"), want: `"a\xc3"`},
+		{value: String("\xed\xa0\x80"), want: `"\xed\xa0\x80"`}, // encoded surrogate
+		{value: Ref{VarTerm("input"), StringTerm("\xff")}, want: `input["\xff"]`},
+		{value: NewArray(StringTerm("\xff")), want: `["\xff"]`},
+		{value: TemplateStringTerm(false, StringTerm("a\xff{")).Value, want: `$"a\xff\{"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			got := tc.value.String()
+			if got != tc.want {
+				t.Fatalf("expected %s, got %s", tc.want, got)
+			}
+			if n := tc.value.(interface{ StringLength() int }).StringLength(); n != len(got) {
+				t.Fatalf("StringLength() = %d, want %d", n, len(got))
+			}
+			if _, err := ParseTerm(got); err == nil {
+				t.Fatalf("expected %s to be rejected by the parser", got)
+			}
+		})
+	}
 }
 
 func TestRefString_Escapes(t *testing.T) {
@@ -944,6 +1085,48 @@ func TestSetOperations(t *testing.T) {
 			t.Errorf("Expected %v for %v %v %v but got: %v", s3, tc.a, tc.op, tc.b, result)
 		}
 	}
+}
+
+func TestSetInternedEmptyImmutable(t *testing.T) {
+	s := MustParseTerm(`{1,2,3}`).Value.(Set)
+
+	// Diff of a set with itself yields the shared interned empty set.
+	empty := s.Diff(s)
+	if empty.Len() != 0 {
+		t.Fatalf("expected empty set from Diff, got %v", empty)
+	}
+	if Value(empty) != InternedEmptySetValue {
+		t.Fatalf("expected Diff to return the interned empty set singleton")
+	}
+
+	// Mutating the shared singleton must fail loudly rather than corrupt it.
+	assertSetMutationPanics(t, empty)
+
+	// A separately obtained empty result is still empty, proving the attempted
+	// mutation did not leak into the process-wide singleton.
+	other := MustParseTerm(`{4,5}`).Value.(Set)
+	stillEmpty := other.Diff(other)
+	if stillEmpty.Len() != 0 {
+		t.Fatalf("interned empty set was corrupted, got %v", stillEmpty)
+	}
+
+	// The exported interned values guard mutation directly as well.
+	assertSetMutationPanics(t, InternedEmptySetValue.(Set))
+	assertSetMutationPanics(t, InternedEmptySet.Value.(Set))
+}
+
+func assertSetMutationPanics(t *testing.T, s Set) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("expected mutating the interned empty set to panic")
+		}
+		if msg, ok := r.(string); !ok || !strings.Contains(msg, "interned set") {
+			t.Fatalf("unexpected panic value: %v", r)
+		}
+	}()
+	s.Add(StringTerm("admin"))
 }
 
 func TestSetCopy(t *testing.T) {
@@ -1632,11 +1815,16 @@ func TestLazyObjectCopy(t *testing.T) {
 		},
 	})
 	y := x.Copy()
-	_, ok := y.(*lazyObj)
-	if !ok {
-		t.Errorf("expected Get() to return another lazy object, got %v %[1]T", y)
-	}
+	y.Insert(StringTerm("d"), BooleanTerm(true))
+	y.Get(StringTerm("a")).Value.(Object).Insert(StringTerm("e"), BooleanTerm(true))
 	assertForced(t, x, false)
+
+	if exp, act := `{"a": {"b": {"c": true}}}`, x.String(); act != exp {
+		t.Errorf("expected copy to leave the original as %v, got %v", exp, act)
+	}
+	if exp, act := `{"a": {"b": {"c": true}, "e": true}, "d": true}`, y.String(); act != exp {
+		t.Errorf("expected copy %v, got %v", exp, act)
+	}
 }
 
 func TestLazyObjectLen(t *testing.T) {
@@ -1736,8 +1924,9 @@ func TestEscapeTemplateStringStringPart(t *testing.T) {
 	}{
 		{inp: "", exp: ""},
 		{inp: "{", exp: "\\{"},
-		{inp: "\\{", exp: "\\{"},
-		{inp: "{\\{}", exp: "\\{\\{}"},
+		{inp: "\\{", exp: "\\\\{"},
+		{inp: "{\\{}", exp: "\\{\\\\{}"},
+		{inp: "C:\\\\{x}", exp: "C:\\\\\\{x}"},
 		{inp: "\n{", exp: "\n\\{"},
 		{inp: "}{", exp: "}\\{"},
 		{inp: "no curly!!!", exp: "no curly!!!"},
@@ -1756,31 +1945,37 @@ func TestEscapeTemplateStringStringPart(t *testing.T) {
 	}
 }
 
-func TestCountUnescapedLeftCurly(t *testing.T) {
+func TestTemplateStringStringRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		inp string
-		exp int
-	}{
-		{inp: "", exp: 0},
-		{inp: "{", exp: 1},
-		{inp: "\\{", exp: 0},
-		{inp: "{\\{}", exp: 1},
-		{inp: "\n{", exp: 1},
-		{inp: "}{", exp: 1},
-		{inp: "no curly!!!", exp: 0},
-		{inp: "{unes{caped", exp: 2},
-		{inp: "{{{{{{{{{{", exp: 10},
-		{inp: "\\{{\\{{\\{{", exp: 3},
+	cases := []string{
+		"$`C:\\\\{x}`",
+		"$`C:\\\\\\{x}`",
+		`$"a\\\{b"`,
+		"$`{\"C:\\\\\"}{x}`",
+		`$"{"C:\\"}{x}"`,
+		"$`{\"C:\\\\\\\\\"}{x}`",
 	}
 
 	for _, c := range cases {
-		t.Run(fmt.Sprintf("%q", c.inp), func(t *testing.T) {
+		t.Run(c, func(t *testing.T) {
 			t.Parallel()
 
-			if got := countUnescapedLeftCurly(c.inp); got != c.exp {
-				t.Fatalf("\nexp %d\ngot %d", c.exp, got)
+			exp := MustParseTerm(c).Value.(*TemplateString)
+			if l := len(exp.String()); l != exp.StringLength() {
+				t.Errorf("StringLength() = %d, len(String()) = %d", exp.StringLength(), l)
+			}
+
+			act, err := ParseTerm(exp.String())
+			if err != nil {
+				t.Fatalf("failed to parse %q: %v", exp.String(), err)
+			}
+
+			// String always prints the single-line form, so compare the parts only
+			if parts := act.Value.(*TemplateString).Parts; !slices.EqualFunc(exp.Parts, parts, func(a, b Node) bool {
+				return a.(interface{ String() string }).String() == b.(interface{ String() string }).String()
+			}) {
+				t.Fatalf("\nexp %v\ngot %v", exp.Parts, parts)
 			}
 		})
 	}

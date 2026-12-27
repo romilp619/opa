@@ -196,6 +196,82 @@ head := (profile in {"default", "bb-public"}) == false`},
 	}
 }
 
+func TestFormatPreservesNestedArithmeticGrouping(t *testing.T) {
+	cases := []struct {
+		name    string
+		policy  string
+		want    string
+		comment string
+		// sameAs is the policy the formatted output must parse to, when formatting
+		// rewrites the call form (e.g. mul(a, b, x) to x = a * b).
+		sameAs string
+	}{
+		{name: "template negation", policy: `a := 3
+p := $"{2 * -a}"`, want: `$"{2 * (0 - a)}"`},
+		{name: "template left group", policy: `p := $"{(1 + 2) * 3}"`, want: `$"{(1 + 2) * 3}"`},
+		{name: "template right group", policy: `p := $"{1 - (2 - 3)}"`, want: `$"{1 - (2 - 3)}"`},
+		{name: "template division", policy: `p := $"{input.a / (input.b - 4)}"`, want: `$"{input.a / (input.b - 4)}"`},
+		{name: "template modulo", policy: `p := $"{(input.a + 1) % 2}"`, want: `$"{(input.a + 1) % 2}"`},
+		{name: "template set operators", policy: `p := $"{({1} | {2}) & {2}}"`, want: `$"{({1} | {2}) & {2}}"`},
+		{name: "template precedence made explicit", policy: `p := $"{1 + 2 * 3}"`, want: `$"{1 + (2 * 3)}"`},
+		{name: "multi-line template", policy: "p := $`{(1 + 2) * 3}`", want: "$`{(1 + 2) * 3}`"},
+		{name: "template comparison of arithmetic", policy: `p := $"{(1 + 2) * 3 == 9}"`, want: `$"{(1 + 2) * 3 == 9}"`},
+		{name: "template plain operands", policy: `p := $"{input.a * input.b}"`, want: `$"{input.a * input.b}"`},
+		{name: "body expression", policy: `p if {
+	(1 + 2) * 3
+}`, want: "(1 + 2) * 3"},
+		{name: "assigned call result", policy: `p := x if {
+	mul(plus(1, 2), 3, x)
+}`, want: "x = (1 + 2) * 3", sameAs: `p := x if {
+	x = (1 + 2) * 3
+}`},
+		{name: "commented operand", policy: `p := $"{(1 + # keep this comment
+	2) * 3}"`, comment: "# keep this comment"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := []byte("package p\n\n" + tc.policy + "\n")
+			parserOpts := ast.ParserOptions{RegoVersion: ast.RegoV1}
+			formatOpts := Opts{RegoVersion: ast.RegoV1}
+			original, err := ast.ParseModuleWithOpts("p.rego", string(source), parserOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			formatted, err := SourceWithOpts("p.rego", source, formatOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reparsed, err := ast.ParseModuleWithOpts("p.rego", string(formatted), parserOpts)
+			if err != nil {
+				t.Fatalf("formatted policy does not parse: %v\n%s", err, formatted)
+			}
+			if tc.sameAs != "" {
+				original, err = ast.ParseModuleWithOpts("p.rego", "package p\n\n"+tc.sameAs+"\n", parserOpts)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !original.Equal(reparsed) {
+				t.Fatalf("formatting changed the AST:\nsource:\n%s\nformatted:\n%s", source, formatted)
+			}
+			if tc.want != "" && !strings.Contains(string(formatted), tc.want) {
+				t.Fatalf("expected %q in formatted policy:\n%s", tc.want, formatted)
+			}
+			if tc.comment != "" && strings.Count(string(formatted), tc.comment) != 1 {
+				t.Fatalf("expected comment exactly once in formatted policy:\n%s", formatted)
+			}
+			again, err := SourceWithOpts("p.rego", formatted, formatOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(formatted, again) {
+				t.Fatalf("formatting is not idempotent:\nfirst:\n%s\nsecond:\n%s", formatted, again)
+			}
+		})
+	}
+}
+
 func TestFormatAssignedResultWithNestedComparisons(t *testing.T) {
 	left := ast.Equal.Call(ast.RefTerm(ast.VarTerm("input"), ast.StringTerm("a")), ast.IntNumberTerm(1))
 	right := ast.Equal.Call(ast.RefTerm(ast.VarTerm("input"), ast.StringTerm("b")), ast.IntNumberTerm(2))
@@ -208,6 +284,108 @@ func TestFormatAssignedResultWithNestedComparisons(t *testing.T) {
 	const want = "out = (input.a == 1) == (input.b == 2)"
 	if string(formatted) != want {
 		t.Fatalf("expected %q, got %q", want, formatted)
+	}
+}
+
+func TestFormatControlCharactersInGeneratedStrings(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "ref key",
+			input: "package p\n\nr := input[\"k\\u0007k\"]\n",
+			want:  "package p\n\nr := input[\"k\\u0007k\"]\n",
+		},
+		{
+			name:  "rule head ref key",
+			input: "package p\n\nA[\"a\\u0002b\"] := 1\n",
+			want:  "package p\n\nA[\"a\\u0002b\"] := 1\n",
+		},
+		{
+			name:  "template string part",
+			input: "package p\n\nt := $\"a\\u0007b{input.x}\\u000b\"\n",
+			want:  "package p\n\nt := $\"a\\u0007b{input.x}\\u000b\"\n",
+		},
+		{
+			name:  "non-printable rune outside the BMP",
+			input: "package p\n\nr := input[\"\\udb40\\udc01\"]\n",
+			want:  "package p\n\nr := input[\"\\udb40\\udc01\"]\n",
+		},
+		{
+			name:  "invisible format characters",
+			input: "package p\n\nr := input[\"\\ufeffa\\u200bb\\u202ec\"]\n",
+			want:  "package p\n\nr := input[\"\\ufeffa\\u200bb\\u202ec\"]\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SourceWithOpts("p.rego", []byte(tc.input), Opts{RegoVersion: ast.RegoV1})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("expected:\n%s\ngot:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+// A Rego string can't hold bytes that are not valid UTF-8, so formatting a
+// string that has them must fail rather than write something that parses to a
+// different value.
+func TestFormatAstInvalidUTF8(t *testing.T) {
+	invalid := ast.StringTerm("a\xffb")
+	rule := func(value *ast.Term) *ast.Rule {
+		return &ast.Rule{Head: ast.NewHead(ast.Var("r"), nil, value), Body: ast.NewBody(ast.NewExpr(ast.BooleanTerm(true)))}
+	}
+
+	cases := []struct {
+		name string
+		node any
+	}{
+		{name: "string", node: invalid},
+		{name: "rule value", node: rule(invalid)},
+		{name: "array element", node: ast.ArrayTerm(invalid)},
+		{name: "object key", node: ast.ObjectTerm(ast.Item(invalid, ast.IntNumberTerm(1)))},
+		{name: "ref key", node: ast.RefTerm(ast.VarTerm("input"), invalid)},
+		{name: "template string part", node: ast.TemplateStringTerm(false, invalid)},
+		{name: "multi-line template string part", node: ast.TemplateStringTerm(true, invalid)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Ast(tc.node)
+			if err == nil {
+				t.Fatalf("expected an error, got:\n%s", got)
+			}
+			if !strings.Contains(err.Error(), "not valid UTF-8") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// Strings without a location are written from their value, so non-printable
+// characters must come out as escapes Rego accepts.
+func TestFormatAstNonPrintableStrings(t *testing.T) {
+	for _, s := range []string{"\u0007", "\u000b", "\u007f", "\ufeff", "\u200b", "\u202e", "\U000e0001", "é😀"} {
+		t.Run(fmt.Sprintf("%q", s), func(t *testing.T) {
+			got, err := Ast(ast.ArrayTerm(ast.StringTerm(s), ast.RefTerm(ast.VarTerm("input"), ast.StringTerm(s))))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			term, err := ast.ParseTerm(string(got))
+			if err != nil {
+				t.Fatalf("output %s is not valid Rego: %v", got, err)
+			}
+			want := ast.ArrayTerm(ast.StringTerm(s), ast.RefTerm(ast.VarTerm("input"), ast.StringTerm(s)))
+			if !term.Equal(want) {
+				t.Fatalf("output %s parses to %v, want %v", got, term, want)
+			}
+		})
 	}
 }
 
@@ -2234,6 +2412,28 @@ func BenchmarkFormatLargePolicy(b *testing.B) {
 		if _, err := AstWithOpts(module, opts); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Each rule carries METADATA comments, so a module of n rules has 4n comments.
+func BenchmarkFormatCommentedRules(b *testing.B) {
+	for _, n := range []int{1000, 5000, 10000} {
+		var sb strings.Builder
+		sb.WriteString("package p\n")
+		for i := range n {
+			fmt.Fprintf(&sb, "\n# METADATA\n# labels:\n#   id: \"rule-%d\"\n#   version: \"1\"\n"+
+				"allow if {\n\tinput.account == \"account-%d\"\n\tstartswith(input.resource, \"store:%d:\")\n}\n", i, i, i%10)
+		}
+		module := ast.MustParseModuleWithOpts(sb.String(), ast.ParserOptions{ProcessAnnotation: true})
+		opts := Opts{RegoVersion: ast.RegoV1, SkipDefensiveCopying: true}
+
+		b.Run(fmt.Sprintf("rules=%d", n), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := AstWithOpts(module, opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

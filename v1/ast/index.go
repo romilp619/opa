@@ -72,6 +72,8 @@ type (
 		// mayEarlyExit decides whether consulting a collection pays; see gather.
 		mayEarlyExit bool
 		counting     *countingIndex
+		// lazy, if not nil, reads the rules on demand, and rules is nil.
+		lazy *lazyIndexRules
 	}
 )
 
@@ -119,13 +121,28 @@ func (i *baseDocEqIndex) Build(rules []*Rule) bool {
 		return false
 	}
 	rules = multiValueFirst(rules)
-
-	i.kind = rules[0].Head.RuleKind()
-
-	i.buildCounting(rules)
-	i.mayEarlyExit = mayEarlyExit(i.rules)
-
+	// Rules at hand can't fail to be read.
+	_ = i.build(len(rules), func(idx int) (*Rule, error) { return rules[idx], nil }, func(r *Rule) *Rule { return r })
 	return true
+}
+
+// build builds the n rules at gives into the index. key gives what stands for a
+// rule or else branch in rules: the rule itself, or a stub that the rule's body
+// isn't kept alive by.
+func (i *baseDocEqIndex) build(n int, at func(int) (*Rule, error), key func(*Rule) *Rule) error {
+	if err := i.buildCounting(n, at, key); err != nil {
+		return err
+	}
+	i.mayEarlyExit = mayEarlyExit(i.rules)
+	return nil
+}
+
+// ruleAt returns the rule or else branch with the given id.
+func (i *baseDocEqIndex) ruleAt(id int32) (*Rule, error) {
+	if i.lazy != nil {
+		return i.lazy.rule(i.groups[id], id)
+	}
+	return i.rules[id], nil
 }
 
 // mayEarlyExit reports whether a caller could stop at the first of these rules
@@ -144,7 +161,7 @@ func (i *baseDocEqIndex) Lookup(resolver ValueResolver) (*IndexResult, error) {
 		ttrPool.Put(tr)
 	}()
 
-	tr.grow(len(i.rules))
+	tr.grow(len(i.groups))
 	tr.counting = util.Or(tr.counting, func() *countingLookup { return &countingLookup{} })
 	if err := i.counting.traverse(resolver, tr, tr.counting); err != nil {
 		return nil, err
@@ -359,11 +376,11 @@ func inCollection(resolver ValueResolver, cache *resolveCache, ref Ref, key *Ter
 			}
 			switch n := native.(type) {
 			case map[string]any:
-				s, ok := key.Value.(String)
+				s, ok := StorageKey(key.Value)
 				if !ok {
 					return false, nil
 				}
-				_, ok = n[string(s)]
+				_, ok = n[s]
 				return ok, nil
 			case []any:
 				return true, nil // as Find's array would below; see inCollections
@@ -380,7 +397,17 @@ func inCollection(resolver ValueResolver, cache *resolveCache, ref Ref, key *Ter
 	case nil:
 		return false, nil
 	case Object:
-		return c.Get(key) != nil, nil
+		if c.Get(key) != nil {
+			return true, nil
+		}
+		// The object may be store data converted to ast: a store read
+		// addresses the key by its storage path form, a number the string
+		// key of the same text (storage.NewPathForRef). A `with` replacement
+		// is looked up as it is, which the exact Get above answers for.
+		if n, ok := key.Value.(Number); ok {
+			return c.Get(StringTerm(n.String())) != nil, nil
+		}
+		return false, nil
 	// Base data read from JSON holds no set, but a store keeping ast.Value can,
 	// and so can a `with` statement replacing the collection.
 	case Set:
@@ -436,7 +463,10 @@ func (i *baseDocEqIndex) gather(tr *trieTraversalResult, resolver ValueResolver,
 				}
 			}
 
-			rule := i.rules[id]
+			rule, err := i.ruleAt(id)
+			if err != nil {
+				return err
+			}
 
 			if g := i.groups[id]; g != group {
 				group, root = g, rule
@@ -456,7 +486,7 @@ func (i *baseDocEqIndex) gather(tr *trieTraversalResult, resolver ValueResolver,
 
 func (i *baseDocEqIndex) AllRules(ValueResolver) (*IndexResult, error) {
 	tr := newTrieTraversalResult()
-	tr.grow(len(i.rules))
+	tr.grow(len(i.groups))
 
 	i.countingAll(tr)
 
@@ -464,11 +494,13 @@ func (i *baseDocEqIndex) AllRules(ValueResolver) (*IndexResult, error) {
 	result.Default = i.defaultRule
 	result.OnlyGroundRefs = i.onlyGroundRefs
 
-	// Every rule, so nothing is asked of the resolver and nothing can fail; see
-	// gather.
-	_ = i.gather(tr, nil, result)
+	// Every rule, so nothing is asked of the resolver; only reading a rule of a
+	// lazy index can fail.
+	if err := i.gather(tr, nil, result); err != nil {
+		return nil, err
+	}
 
-	result.EarlyExit = !tr.multiple
+	result.EarlyExit = resultMayEarlyExit(result)
 
 	return result, nil
 }
@@ -1442,28 +1474,28 @@ func globPatternToArray(pattern *Term, delim string) *Term {
 		return nil
 	}
 
-	parts := splitStringEscaped(string(s), delim)
+	// An escape either hides a segment boundary (`\.` joins two segments into
+	// one) or marks a literal the looked-up value carries as it is (`\*`) --
+	// neither lines up with the segments a value splits into, so the pattern is
+	// not used for indexing.
+	if strings.ContainsRune(string(s), '\\') {
+		return nil
+	}
+
+	parts := splitString(string(s), delim)
 	arr := make([]*Term, len(parts))
 
 	for i := range parts {
 		if parts[i] == "*" {
 			arr[i] = globwildcard
 		} else {
-			var escaped bool
 			for _, c := range parts[i] {
-				if c == '\\' {
-					escaped = !escaped
-					continue
+				switch c {
+				case '[', '?', '{', '*':
+					// TODO(tsandall): super glob and character pattern
+					// matching not supported yet.
+					return nil
 				}
-				if !escaped {
-					switch c {
-					case '[', '?', '{', '*':
-						// TODO(tsandall): super glob and character pattern
-						// matching not supported yet.
-						return nil
-					}
-				}
-				escaped = false
 			}
 			arr[i] = StringTerm(parts[i])
 		}
@@ -1472,27 +1504,21 @@ func globPatternToArray(pattern *Term, delim string) *Term {
 	return ArrayTerm(arr...)
 }
 
-// splits s on characters in delim except if delim characters have been escaped
-// with reverse solidus.
-func splitStringEscaped(s string, delim string) []string {
+// splitString splits s on any character in delim. The matched value is split
+// the way glob.match sees it: a backslash is an ordinary character, it
+// escapes nothing outside a pattern.
+func splitString(s string, delim string) []string {
 	var last, curr int
-	var escaped bool
 	var result []string
 
 	for ; curr < len(s); curr++ {
-		if s[curr] == '\\' || escaped {
-			escaped = !escaped
-			continue
-		}
 		if strings.ContainsRune(delim, rune(s[curr])) {
 			result = append(result, s[last:curr])
 			last = curr + 1
 		}
 	}
 
-	result = append(result, s[last:])
-
-	return result
+	return append(result, s[last:])
 }
 
 func stringSliceToArray(s []string) *Array {

@@ -204,6 +204,41 @@ type Params struct {
 	// PprofEnabled flag controls whether pprof endpoints are enabled
 	PprofEnabled bool
 
+	// DisablePolicyAPI turns off the server's Policy API (/v1/policies).
+	DisablePolicyAPI bool
+
+	// DisableDataWriteAPI turns off writes (PUT, PATCH, DELETE) through the
+	// server's Data API. Reads and policy decisions are unaffected.
+	DisableDataWriteAPI bool
+
+	// DisableQueryAPI turns off the server's Query API (/v1/query), which
+	// evaluates queries supplied by the client.
+	DisableQueryAPI bool
+
+	// DisablePartialEvalAPI turns off POST /v1/compile, which partially
+	// evaluates queries supplied by the client. /v1/compile/{path} is
+	// unaffected.
+	DisablePartialEvalAPI bool
+
+	// DisableConfigAPI turns off the server's Config API (/v1/config).
+	DisableConfigAPI bool
+
+	// DisableStatusAPI turns off the server's Status API (/v1/status).
+	DisableStatusAPI bool
+
+	// DisableIndexPage turns off the page with version and build information
+	// that the server serves on GET /. Policy decisions through POST / are
+	// unaffected.
+	DisableIndexPage bool
+
+	// DisableDebugParams makes the server reject the explain, instrument,
+	// metrics and provenance query parameters.
+	DisableDebugParams bool
+
+	// DisableMainMetrics stops the server from serving /metrics on Addrs. It
+	// is still served on DiagnosticAddrs.
+	DisableMainMetrics bool
+
 	// DecisionIDFactory generates decision IDs to include in API responses
 	// sent by the server (in response to Data API queries.)
 	DecisionIDFactory func() string
@@ -312,6 +347,12 @@ type Params struct {
 	// Only applicable when using the default in-memory store, and not when used together with the DiskStorage option.
 	ReadAstValuesFromStore bool
 
+	// Capabilities, when set, is applied to compilers that evaluate policies
+	// and to the REPL. file:// $refs in json.match_schema and json.verify_schema
+	// are permitted only when AllowFilesystem is set. Nil leaves compilation to
+	// install this version's capabilities, which refuse those refs.
+	Capabilities *ast.Capabilities
+
 	// ExtraDiscoveryOpts allows for passing options to the discovery plugin, as instantiated by the runtime.
 	ExtraDiscoveryOpts []func(*discovery.Discovery)
 
@@ -342,6 +383,7 @@ func (p *Params) parserOptions() ast.ParserOptions {
 	return ast.ParserOptions{
 		ProcessAnnotation: true,
 		RegoVersion:       p.regoVersion(),
+		Capabilities:      p.Capabilities,
 	}
 }
 
@@ -489,7 +531,7 @@ func NewRuntime(ctx context.Context, params Params) (*Runtime, error) {
 	}
 	registeredHooksMux.Unlock()
 
-	if err := params.Hooks.Validate(); err != nil {
+	if err := plugins.ValidateHooks(params.Hooks); err != nil {
 		return nil, err
 	}
 
@@ -1063,6 +1105,15 @@ func (rt *Runtime) buildServer(ctx context.Context) (*server.Server, error) {
 		WithManager(rt.Manager).
 		WithCompilerErrorLimit(rt.Params.ErrorLimit).
 		WithPprofEnabled(rt.Params.PprofEnabled).
+		WithPolicyAPIEnabled(!rt.Params.DisablePolicyAPI).
+		WithDataWriteAPIEnabled(!rt.Params.DisableDataWriteAPI).
+		WithQueryAPIEnabled(!rt.Params.DisableQueryAPI).
+		WithPartialEvalAPIEnabled(!rt.Params.DisablePartialEvalAPI).
+		WithConfigAPIEnabled(!rt.Params.DisableConfigAPI).
+		WithStatusAPIEnabled(!rt.Params.DisableStatusAPI).
+		WithIndexPageEnabled(!rt.Params.DisableIndexPage).
+		WithDebugParamsEnabled(!rt.Params.DisableDebugParams).
+		WithMainMetricsEnabled(!rt.Params.DisableMainMetrics).
 		WithAddresses(*rt.Params.Addrs).
 		WithH2CEnabled(rt.Params.H2CEnabled).
 		// always use the initial values for the certificate and ca pool, reloading behavior is configured below
@@ -1173,6 +1224,9 @@ func (rt *Runtime) StartREPL(ctx context.Context) error {
 		WithInitBundles(rt.loadedPathsResult.Bundles).
 		WithConsoleInput(rt.Params.ConsoleInput).
 		WithStderrWriter(rt.Params.Output)
+	if rt.Params.Capabilities != nil {
+		repl = repl.WithCapabilities(rt.Params.Capabilities)
+	}
 
 	if rt.Params.Watch {
 		if err := rt.startWatcher(ctx, rt.Params.Paths, onReloadPrinter(rt.Params.Output)); err != nil {

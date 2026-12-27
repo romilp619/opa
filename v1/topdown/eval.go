@@ -107,6 +107,7 @@ type eval struct {
 	external                    *resolverTrie
 	externalTreeStack           *externalTreeStack
 	targetStack                 *refStack
+	inputMocked                 bool // a with sets a part of input that is not unknown; mocks of unknown parts stay on the saved call
 	traceLastLocation           *ast.Location
 	instr                       *Instrumentation
 	builtins                    map[string]*Builtin
@@ -150,11 +151,11 @@ var (
 	deecPool          = util.NewSyncPool[deferredEarlyExitContainer]()
 	resolverPool      = util.NewSyncPool[evalResolver]()
 	arraysRecPool     = util.NewSyncPool[biunifyArraysRecParams]()
+	stepContPool      = util.NewResettablePool[stepCont]()
 	evalFuncPool      = util.NewResettablePool[evalFunc]()
 	evalBuiltinPool   = util.NewResettablePool[evalBuiltin]()
 	evalTermNextPool  = util.NewResettablePool[evalTermNext]()
 	bodyContainerPool = util.NewSyncPoolWithConstructor(newBodyContainer)
-	stepContPool      = util.NewResettablePool[stepCont]()
 )
 
 func (e *eval) Run(iter evalIterator) error {
@@ -284,7 +285,7 @@ func (e *eval) unknownBody(body ast.Body, b *bindings) bool {
 
 func (e *eval) saveRequired(saveSet *saveSet, b *bindings, x any, rec bool) bool {
 	return saveRequired(
-		e.compiler.RuleTree, e.externalTreeStack, e.inliningControl,
+		e.compiler, e.externalTreeStack, e.inliningControl,
 		true, saveSet, b, x, rec,
 	)
 }
@@ -851,8 +852,9 @@ func (e *eval) evalWith(iter evalIterator) error {
 			}
 
 			// with target is data or input (not built-in)
-			if e.saveSet.ContainsRecursive(with.Value, e.bindings) {
-				return e.saveExprMarkUnknowns(expr, e.bindings, func() error {
+			if e.saveSet.ContainsRecursive(with.Value, e.bindings) || e.withUnknownArray(with.Target) {
+				// Copied: saving replaces With and Location, and expr is the module's.
+				return e.saveExprMarkUnknowns(expr.Copy(), e.bindings, func() error {
 					return e.next(iter)
 				})
 			}
@@ -903,7 +905,12 @@ func (e *eval) evalWith(iter evalIterator) error {
 		})
 	}
 
-	data, err := mergeTermWithValues(e.data, pairsData)
+	dataBase, err := e.withDataBase(pairsData)
+	if err != nil {
+		return e.withStackTrace(err)
+	}
+
+	data, err := mergeTermWithValues(dataBase, pairsData)
 	if err != nil {
 		return e.withStackTrace(&Error{
 			Code:     ConflictErr,
@@ -912,41 +919,96 @@ func (e *eval) evalWith(iter evalIterator) error {
 		})
 	}
 
-	oldInput, oldData, pushedFrame := e.evalWithPush(input, data, functionMocks, targets, disable)
+	saved := e.evalWithPush(input, data, functionMocks, targets, disable)
 
 	err = e.evalStep(func(e *eval) error {
-		e.evalWithPop(oldInput, oldData, pushedFrame)
+		e.evalWithPop(saved)
 		err := e.next(iter)
-		oldInput, oldData, pushedFrame = e.evalWithPush(input, data, functionMocks, targets, disable)
+		saved = e.evalWithPush(input, data, functionMocks, targets, disable)
 		return err
 	}, false)
 	err = e.withStackTrace(err)
 
-	e.evalWithPop(oldInput, oldData, pushedFrame)
+	e.evalWithPop(saved)
 
 	return err
 }
 
-func (e *eval) evalWithPush(input, data *ast.Term, functionMocks [][2]*ast.Term, targets, disable []ast.Ref) (*ast.Term, *ast.Term, bool) {
-	var oldInput *ast.Term
-	var pushedFrame bool
+// withUnknownArray returns true if target indexes into an array that is
+// (partly) unknown, as the with statement cannot modify it then.
+func (e *eval) withUnknownArray(target *ast.Term) bool {
+	ref := target.Value.(ast.Ref)
+	i := firstNumberIndex(ref)
+	return i >= 0 && e.unknown(ref[:i], e.bindings)
+}
+
+// withDataBase returns e.data extended with the base documents from storage
+// that are modified by the array index with targets in pairs. A number in a
+// with target can only index into an existing array, and e.data only holds the
+// values set by enclosing with statements.
+func (e *eval) withDataBase(pairs [][2]*ast.Term) (*ast.Term, error) {
+	base := e.data
+	for _, pair := range pairs {
+		target := pair[0].Value.(ast.Ref)
+		i := firstNumberIndex(target)
+		if i < 0 {
+			continue
+		}
+		prefix := target[:i]
+		if base != nil {
+			if _, err := base.Value.Find(prefix[1:]); err == nil {
+				continue
+			}
+		}
+		// Replaced by an enclosing with statement, so storage is not visible.
+		if e.targetStack.Prefixed(prefix) {
+			continue
+		}
+		v, err := e.resolveReadFromStorage(prefix, nil)
+		if err != nil {
+			return nil, err
+		}
+		if v == nil {
+			continue
+		}
+		base, err = mergeTermWithValues(base, [][2]*ast.Term{{ast.NewTerm(prefix), ast.NewTerm(v)}})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return base, nil
+}
+
+// withSaved is the state evalWithPush replaces and evalWithPop restores.
+type withSaved struct {
+	input, data *ast.Term
+	pushedFrame bool
+	inputMocked bool
+}
+
+func (e *eval) evalWithPush(input, data *ast.Term, functionMocks [][2]*ast.Term, targets, disable []ast.Ref) withSaved {
+	saved := withSaved{inputMocked: e.inputMocked}
 
 	if input != nil {
-		oldInput = e.input
+		saved.input = e.input
 		e.input = input
 
 		// When input changes, push a new frame for external tree caching
 		if e.externalTreeStack != nil {
 			e.externalTreeStack.PushFrame()
-			pushedFrame = true
+			saved.pushedFrame = true
 		}
 	}
 
-	var oldData *ast.Term
-
 	if data != nil {
-		oldData = e.data
+		saved.data = e.data
 		e.data = data
+	}
+
+	if e.saveSet != nil && !e.inputMocked {
+		e.inputMocked = slices.ContainsFunc(targets, func(t ast.Ref) bool {
+			return t.HasPrefix(ast.InputRootRef) && !e.unknownCovers(t)
+		})
 	}
 
 	e.comprehensionCache = util.Or(e.comprehensionCache, newComprehensionCache)
@@ -960,10 +1022,10 @@ func (e *eval) evalWithPush(input, data *ast.Term, functionMocks [][2]*ast.Term,
 	e.functionMocks = util.Or(e.functionMocks, newFunctionMocksStack)
 	e.functionMocks.PutPairs(functionMocks)
 
-	return oldInput, oldData, pushedFrame
+	return saved
 }
 
-func (e *eval) evalWithPop(input, data *ast.Term, popFrame bool) {
+func (e *eval) evalWithPop(saved withSaved) {
 	// NOTE(ae) no nil checks here as we assume evalWithPush always called first
 	e.inliningControl.PopDisable()
 	e.targetStack.Pop()
@@ -972,12 +1034,13 @@ func (e *eval) evalWithPop(input, data *ast.Term, popFrame bool) {
 	e.functionMocks.PopPairs()
 
 	// When input is restored, pop the external tree frame
-	if popFrame {
+	if saved.pushedFrame {
 		e.externalTreeStack.PopFrame()
 	}
 
-	e.data = data
-	e.input = input
+	e.data = saved.data
+	e.input = saved.input
+	e.inputMocked = saved.inputMocked
 }
 
 func (e *eval) setupAndEvalNotPartial(iter evalIterator) error {
@@ -1085,12 +1148,26 @@ func (e *eval) evalNotPartial(expr *ast.Expr, unNegateFn unNegateFn, complementF
 	})
 }
 
+func copyLocation(loc *ast.Location) *ast.Location {
+	if loc == nil {
+		return nil
+	}
+	cpy := *loc
+	return &cpy
+}
+
 func (e *eval) evalNotPartialSupport(negationID uint64, expr *ast.Expr, supportTermsFn supportTermsFn, unknowns ast.VarSet, queries []ast.Body, iter evalIterator) error {
-	// Prepare support rule head.
+	// Prepare support rule head. Query IDs restart in every partial evaluation, so
+	// skip names that earlier ones (compiled in, as with opa build -O) already use.
 	supportName := fmt.Sprintf("__not%d_%d_%d__", e.queryID, e.index, negationID)
 	term := ast.RefTerm(ast.DefaultRootDocument, e.saveNamespace, ast.StringTerm(supportName))
+	for i := 1; e.compiler.RuleTree.Find(term.Value.(ast.Ref)) != nil; i++ {
+		supportName = fmt.Sprintf("__not%d_%d_%d_%d__", e.queryID, e.index, negationID, i)
+		term = ast.RefTerm(ast.DefaultRootDocument, e.saveNamespace, ast.StringTerm(supportName))
+	}
 	path := term.Value.(ast.Ref)
 	head := ast.NewHead(ast.Var(supportName), nil, ast.BooleanTerm(true))
+	head.Location = copyLocation(expr.Location)
 
 	bodyVars := ast.NewVarSet()
 
@@ -1106,7 +1183,7 @@ func (e *eval) evalNotPartialSupport(negationID uint64, expr *ast.Expr, supportT
 
 	// Save support rules.
 	for _, query := range queries {
-		e.saveSupport.Insert(path, &ast.Rule{Head: head, Body: query})
+		e.saveSupport.Insert(path, &ast.Rule{Location: copyLocation(expr.Location), Head: head, Body: query})
 	}
 
 	// Save expression that refers to support rule set.
@@ -2620,22 +2697,12 @@ func (e *evalFunc) evalValue(iter unifyIterator, argCount int, findOne bool) err
 	var prev *ast.Term
 
 	return withSuppressEarlyExit(func() error {
-		// NOTE(anders): weird trick to eliminate bounds check when setting
-		// the last element of e.args. Since we do this repeatedly this seems
-		// like a micro-optimization worth doing. The value copy is likely needed
-		// because the compiler otherwise can't prove e.args isn't modified outside
-		// of this function.
-		args, lastIdx := e.args, uint(len(e.args)-1)
-		if lastIdx >= uint(len(args)) {
-			return nil
-		}
-
 		var outerEe *deferredEarlyExitError
 		for _, rule := range e.ir.Rules {
 			copy(e.args, rule.Head.Args)
 			numHeadArgs := len(rule.Head.Args)
 			if numArgs == numHeadArgs+1 {
-				args[lastIdx] = rule.Head.Value
+				e.args[numArgs-1] = rule.Head.Value
 			}
 
 			next, err := e.evalOneRule(iter, rule, prev, findOne)
@@ -2652,7 +2719,7 @@ func (e *evalFunc) evalValue(iter unifyIterator, argCount int, findOne bool) err
 				for _, erule := range e.ir.Else[rule] {
 					copy(e.args, erule.Head.Args)
 					if numArgs == numHeadArgs+1 {
-						args[lastIdx] = erule.Head.Value
+						e.args[numArgs-1] = erule.Head.Value
 					}
 
 					next, err = e.evalOneRule(iter, erule, prev, findOne)
@@ -2678,7 +2745,7 @@ func (e *evalFunc) evalValue(iter unifyIterator, argCount int, findOne bool) err
 		if e.ir.Default != nil && prev == nil {
 			copy(e.args, e.ir.Default.Head.Args)
 			if numArgs == len(e.ir.Default.Head.Args)+1 {
-				args[lastIdx] = e.ir.Default.Head.Value
+				e.args[numArgs-1] = e.ir.Default.Head.Value
 			}
 
 			_, err := e.evalOneRule(iter, e.ir.Default, prev, findOne)
@@ -2860,6 +2927,7 @@ func (e *evalFunc) partialEvalSupportRule(rule *ast.Rule, path ast.Ref) error {
 		if e.e.compiler.PassesTypeCheck(plugged) {
 			e.e.evaluated.Record(rule)
 			head := &ast.Head{
+				Location:  copyLocation(rule.Head.Location),
 				Name:      rule.Head.Name,
 				Reference: rule.Head.Reference,
 				Value:     child.bindings.PlugNamespaced(rule.Head.Value, e.e.caller.bindings),
@@ -2870,9 +2938,10 @@ func (e *evalFunc) partialEvalSupportRule(rule *ast.Rule, path ast.Ref) error {
 			}
 
 			e.e.saveSupport.Insert(path, &ast.Rule{
-				Head:    head,
-				Body:    plugged,
-				Default: rule.Default,
+				Location: copyLocation(rule.Location),
+				Head:     head,
+				Body:     plugged,
+				Default:  rule.Default,
 			})
 		}
 		child.traceRedo(rule)
@@ -3752,6 +3821,7 @@ func (e evalVirtualPartial) partialEvalSupportRule(rule *ast.Rule, _ ast.Ref) (b
 			pkg, ruleRef := splitPackageAndRule(ref)
 
 			head := ast.RefHead(ruleRef, value)
+			head.Location = copyLocation(rule.Head.Location)
 
 			// key is also part of ref in single-value rules, and can be dropped
 			if rule.Head.Key != nil && rule.Head.RuleKind() == ast.MultiValue {
@@ -3774,9 +3844,10 @@ func (e evalVirtualPartial) partialEvalSupportRule(rule *ast.Rule, _ ast.Ref) (b
 			}
 
 			e.e.saveSupport.InsertByPkg(pkg, &ast.Rule{
-				Head:    head,
-				Body:    plugged,
-				Default: rule.Default,
+				Location: copyLocation(rule.Location),
+				Head:     head,
+				Body:     plugged,
+				Default:  rule.Default,
 			})
 		}
 		child.traceRedo(rule)
@@ -4002,7 +4073,7 @@ func getNestedObject(ref ast.Ref, rootObj *ast.Object, b *bindings, leaves leafO
 		key := b.Plug(term)
 		if child := (*current).Get(key); child != nil {
 			val, ok := child.Value.(ast.Object)
-			if _, leaf := leaves[child]; !ok || leaf {
+			if !ok || leaves.isLeafObject(child) {
 				return nil, objectDocKeyConflictErr(l)
 			}
 			current = &val
@@ -4016,18 +4087,44 @@ func getNestedObject(ref ast.Ref, rootObj *ast.Object, b *bindings, leaves leafO
 	return current, nil
 }
 
-// leafObjects holds the object values rules which wrote into a partial object,
-// so that a rule writing to a child path conflicts and prevents writes.
-type leafObjects map[*ast.Term]struct{}
+// leafObjects tracks the leaf values rule contributions merge into while a
+// partial object is being built in one evaluation loop.
+type leafObjects struct {
+	// objs holds the object leaves single-value rules wrote, so that a rule
+	// writing to a child path conflicts and is prevented.
+	objs map[*ast.Term]struct{}
+	// sets holds the set leaves this loop created or copied, and therefore
+	// owns. A later contribution to such a leaf may mutate it in place. Any
+	// other set found at a leaf is shared (a compiled rule-head literal or an
+	// interned empty) and must be copied before we mutate it.
+	sets map[*ast.Term]struct{}
+}
 
-func (l *leafObjects) add(t *ast.Term) {
+func (l *leafObjects) addObject(t *ast.Term) {
 	if _, ok := t.Value.(ast.Object); !ok {
 		return
 	}
-	if *l == nil {
-		*l = make(leafObjects)
+	if l.objs == nil {
+		l.objs = make(map[*ast.Term]struct{})
 	}
-	(*l)[t] = struct{}{}
+	l.objs[t] = struct{}{}
+}
+
+func (l *leafObjects) isLeafObject(t *ast.Term) bool {
+	_, ok := l.objs[t]
+	return ok
+}
+
+func (l *leafObjects) addOwnedSet(t *ast.Term) {
+	if l.sets == nil {
+		l.sets = make(map[*ast.Term]struct{})
+	}
+	l.sets[t] = struct{}{}
+}
+
+func (l *leafObjects) ownsSet(t *ast.Term) bool {
+	_, ok := l.sets[t]
+	return ok
 }
 
 func (e evalVirtualPartial) reduce(rule *ast.Rule, b *bindings, result *ast.Term, leaves *leafObjects) (*ast.Term, bool, error) {
@@ -4057,8 +4154,11 @@ func (e evalVirtualPartial) reduce(rule *ast.Rule, b *bindings, result *ast.Term
 		}
 
 		if kind := head.RuleKind(); kind == ast.SingleValue {
-			// We're inserting into an object
-			val := b.Plug(head.Value) // head.Value instance is shared between rule enumerations;but this is ok, as we don't allow rules to modify each others values.
+			// We're inserting into an object.
+			// head.Value is shared across rule enumerations. We never mutate it
+			// in place: a contains rule that extends a set leaf copies the set
+			// first, so this shared value stays intact.
+			val := b.Plug(head.Value)
 
 			if curr := (*leafObj).Get(leafKey); curr != nil {
 				if !curr.Equal(val) {
@@ -4067,20 +4167,36 @@ func (e evalVirtualPartial) reduce(rule *ast.Rule, b *bindings, result *ast.Term
 				exists = true
 			} else {
 				(*leafObj).Insert(leafKey, val)
-				leaves.add(val)
+				leaves.addObject(val)
 			}
 		} else {
 			// We're inserting into a set
 			var set *ast.Set
 			if leaf := (*leafObj).Get(leafKey); leaf != nil {
-				if s, ok := leaf.Value.(ast.Set); ok {
+				s, ok := leaf.Value.(ast.Set)
+				if !ok {
+					return nil, false, objectDocKeyConflictErr(head.Location)
+				}
+				if leaves.ownsSet(leaf) {
+					// We created this set earlier in this loop, so we may
+					// mutate it in place.
 					set = &s
 				} else {
-					return nil, false, objectDocKeyConflictErr(head.Location)
+					// The existing set is shared (a compiled rule-head literal
+					// or an interned empty). We copy it, take ownership of the
+					// copy, and mutate that so we never corrupt a value owned by
+					// another rule or the interning cache.
+					cpy := s.Copy()
+					owned := ast.NewTerm(cpy)
+					(*leafObj).Insert(leafKey, owned)
+					leaves.addOwnedSet(owned)
+					set = &cpy
 				}
 			} else {
 				s := ast.NewSet()
-				(*leafObj).Insert(leafKey, ast.NewTerm(s))
+				owned := ast.NewTerm(s)
+				(*leafObj).Insert(leafKey, owned)
+				leaves.addOwnedSet(owned)
 				set = &s
 			}
 
@@ -4380,6 +4496,7 @@ func (e evalVirtualComplete) partialEvalSupportRule(rule *ast.Rule, packagePath 
 		if e.e.compiler.PassesTypeCheck(plugged) {
 			e.e.evaluated.Record(rule)
 			head := ast.RefHead(ruleRef, child.bindings.PlugNamespaced(rule.Head.Value, e.e.caller.bindings))
+			head.Location = copyLocation(rule.Head.Location)
 
 			if !e.e.inliningControl.shallow {
 				cp := copypropagation.New(head.Vars()).
@@ -4389,9 +4506,10 @@ func (e evalVirtualComplete) partialEvalSupportRule(rule *ast.Rule, packagePath 
 			}
 
 			e.e.saveSupport.InsertByPkg(packagePath, &ast.Rule{
-				Head:    head,
-				Body:    plugged,
-				Default: rule.Default,
+				Location: copyLocation(rule.Location),
+				Head:     head,
+				Body:     plugged,
+				Default:  rule.Default,
 			})
 		}
 		child.traceRedo(rule)
@@ -4429,6 +4547,11 @@ type evalTerm struct {
 
 func (e evalTerm) eval(iter unifyIterator) error {
 	if len(e.ref) == e.pos {
+		// The concrete document holds stand-ins for the unknowns below it, so
+		// unifying with it would drop them: save the reference instead.
+		if e.e.partial() && e.e.saveSet.Below(e.ref, e.bindings) {
+			return e.e.saveUnify(ast.NewTerm(e.pluggedPrefix()), e.rterm, e.bindings, e.rbindings, iter)
+		}
 		return e.e.biunify(e.term, e.rterm, e.termbindings, e.rbindings, iter)
 	}
 
@@ -4727,7 +4850,8 @@ func (e evalEvery) eval(iter unifyIterator) error {
 	// domain or body: save the expression, PE its body.
 	domainUnknown := e.e.unknown(e.every.Domain, e.e.bindings)
 	if domainUnknown || e.e.unknownBody(e.every.Body, e.e.bindings) {
-		if !domainUnknown {
+		// The unrolled expressions would not carry the with modifiers of the every.
+		if !domainUnknown && len(e.expr.With) == 0 {
 			pairs, ok, err := e.knownDomain()
 			if err != nil {
 				return err
@@ -5395,11 +5519,34 @@ func (e *eval) comprehensionIndex(term *ast.Term) *ast.ComprehensionIndex {
 	return e.compiler.ComprehensionIndex(term)
 }
 
-func (e *eval) namespaceRef(ref ast.Ref) ast.Ref {
-	if e.skipSaveNamespace {
-		return ref.CopyNonGround()
+// unknownCovers reports whether ref is inside an unknown.
+func (e *eval) unknownCovers(ref ast.Ref) bool {
+	for el := e.saveSet.l.Front(); el != nil; el = el.Next() {
+		if slices.ContainsFunc(el.Value.(*saveSetElem).refs, ref.HasPrefix) {
+			return true
+		}
 	}
-	return ref.Insert(e.saveNamespace, 1)
+	return false
+}
+
+// Support rules generated under mocks have them baked in, so they get a namespace
+// per set of mocks, apart from the unmocked rule.
+func (e *eval) namespaceRef(ref ast.Ref) ast.Ref {
+	mocks := mockContext{funcs: e.functionMocks.merged(), data: e.data}
+	if e.inputMocked {
+		mocks.input = e.input
+	}
+	if mocks.funcs == nil && mocks.data == nil && mocks.input == nil {
+		if e.skipSaveNamespace {
+			return ref.CopyNonGround()
+		}
+		return ref.Insert(e.saveNamespace, 1)
+	}
+	name := func(id int) *ast.Term { return ast.StringTerm("__mocks" + strconv.Itoa(id) + "__") }
+	id := e.saveSupport.mockID(mocks, func(id int) bool {
+		return e.compiler.RuleTree.Find(ast.Ref{ast.DefaultRootDocument, e.saveNamespace, name(id)}) != nil
+	})
+	return ref.Insert(e.saveNamespace, 1).Insert(name(id), 2)
 }
 
 type savePair struct {
