@@ -2427,6 +2427,53 @@ func TestSplitString(t *testing.T) {
 			delims: ":.",
 			exp:    []string{"foo", "bar", "baz"},
 		},
+		{
+			// U+00B7 MIDDLE DOT is the delimiter. The last byte of U+00F7
+			// DIVISION SIGN is 0xB7, which must not be treated as that delimiter.
+			input:  "user\u00b7\u00f7x",
+			delims: "\u00b7",
+			exp:    []string{"user", "\u00f7x"},
+		},
+		{
+			input:  "user\u00b7a\u00b7b",
+			delims: "\u00b7",
+			exp:    []string{"user", "a", "b"},
+		},
+		{
+			input:  "a\u00f7b",
+			delims: "\u00b7",
+			exp:    []string{"a\u00f7b"},
+		},
+		{
+			input:  "foo\u2022bar\u2022baz",
+			delims: "\u2022",
+			exp:    []string{"foo", "bar", "baz"},
+		},
+		{
+			input:  "foo\u2014bar\u2014baz",
+			delims: "\u2014",
+			exp:    []string{"foo", "bar", "baz"},
+		},
+		{
+			input:  "left\U0001F600right",
+			delims: "\U0001F600",
+			exp:    []string{"left", "right"},
+		},
+		{
+			input:  "\u4e2d\u6587\u30fb\u6e2c\u8a66",
+			delims: "\u30fb",
+			exp:    []string{"\u4e2d\u6587", "\u6e2c\u8a66"},
+		},
+		{
+			input:  "foo\u00b7bar.baz",
+			delims: "\u00b7.",
+			exp:    []string{"foo", "bar", "baz"},
+		},
+		{
+			input:  "\u2022foo\u2022",
+			delims: "\u2022",
+			exp:    []string{"", "foo", ""},
+		},
 	}
 
 	for _, tc := range tests {
@@ -2439,6 +2486,151 @@ func TestSplitString(t *testing.T) {
 				if result[i] != tc.exp[i] {
 					t.Fatalf("Expected %v in pos %v but got %v", tc.exp[i], i, result[i])
 				}
+			}
+		})
+	}
+}
+
+func TestIndexGlobMatchNonASCIIDelimiter(t *testing.T) {
+	opts := ParserOptions{AllFutureKeywords: true}
+	mod := MustParseModuleWithOpts(`package test
+
+	glob_mid if {
+		x = input.x
+		glob.match("user\u00b7*", ["\u00b7"], x)
+	}
+
+	glob_bullet if {
+		x = input.x
+		glob.match("foo\u2022*", ["\u2022"], x)
+	}
+
+	glob_emdash if {
+		x = input.x
+		glob.match("foo\u2014*", ["\u2014"], x)
+	}
+
+	glob_emoji if {
+		x = input.x
+		glob.match("left😀*", ["😀"], x)
+	}
+
+	glob_cjk if {
+		x = input.x
+		glob.match("\u4e2d\u6587\u30fb*", ["\u30fb"], x)
+	}
+	`, opts)
+
+	tests := []struct {
+		note       string
+		ruleset    string
+		input      string
+		expectedRS []string
+	}{
+		{
+			note:    "middle dot: division sign is not a delimiter",
+			ruleset: "glob_mid",
+			input:   `{"x": "user\u00b7\u00f7x"}`,
+			expectedRS: []string{
+				`glob_mid if { x = input.x; glob.match("user\u00b7*", ["\u00b7"], x) }`,
+			},
+		},
+		{
+			note:    "middle dot: matching prefix",
+			ruleset: "glob_mid",
+			input:   `{"x": "user\u00b7abc"}`,
+			expectedRS: []string{
+				`glob_mid if { x = input.x; glob.match("user\u00b7*", ["\u00b7"], x) }`,
+			},
+		},
+		{
+			note:       "middle dot: different prefix",
+			ruleset:    "glob_mid",
+			input:      `{"x": "admin\u00b7abc"}`,
+			expectedRS: []string{},
+		},
+		{
+			note:    "bullet: matching prefix",
+			ruleset: "glob_bullet",
+			input:   `{"x": "foo\u2022bar"}`,
+			expectedRS: []string{
+				`glob_bullet if { x = input.x; glob.match("foo\u2022*", ["\u2022"], x) }`,
+			},
+		},
+		{
+			note:       "bullet: different prefix",
+			ruleset:    "glob_bullet",
+			input:      `{"x": "baz\u2022bar"}`,
+			expectedRS: []string{},
+		},
+		{
+			note:    "em dash: matching prefix",
+			ruleset: "glob_emdash",
+			input:   `{"x": "foo\u2014bar"}`,
+			expectedRS: []string{
+				`glob_emdash if { x = input.x; glob.match("foo\u2014*", ["\u2014"], x) }`,
+			},
+		},
+		{
+			note:       "em dash: different prefix",
+			ruleset:    "glob_emdash",
+			input:      `{"x": "baz\u2014bar"}`,
+			expectedRS: []string{},
+		},
+		{
+			note:    "emoji: matching prefix",
+			ruleset: "glob_emoji",
+			input:   `{"x": "left😀right"}`,
+			expectedRS: []string{
+				`glob_emoji if { x = input.x; glob.match("left😀*", ["😀"], x) }`,
+			},
+		},
+		{
+			note:       "emoji: different prefix",
+			ruleset:    "glob_emoji",
+			input:      `{"x": "other😀right"}`,
+			expectedRS: []string{},
+		},
+		{
+			note:    "cjk: matching prefix",
+			ruleset: "glob_cjk",
+			input:   `{"x": "\u4e2d\u6587\u30fb\u6e2c\u8a66"}`,
+			expectedRS: []string{
+				`glob_cjk if { x = input.x; glob.match("\u4e2d\u6587\u30fb*", ["\u30fb"], x) }`,
+			},
+		},
+		{
+			note:       "cjk: different prefix",
+			ruleset:    "glob_cjk",
+			input:      `{"x": "\u65e5\u672c\u30fb\u6e2c\u8a66"}`,
+			expectedRS: []string{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.note, func(t *testing.T) {
+			var rules []*Rule
+			for _, rule := range mod.Rules {
+				if rule.Head.Name == Var(tc.ruleset) {
+					rules = append(rules, rule)
+				}
+			}
+			index := newBaseDocEqIndex(func(Ref) bool { return false })
+			if !index.Build(rules) {
+				t.Fatal("Expected index build to succeed")
+			}
+
+			result, err := index.Lookup(testResolver{input: MustParseTerm(tc.input)})
+			if err != nil {
+				t.Fatalf("Unexpected error during index lookup: %v", err)
+			}
+
+			var expectedRS RuleSet
+			for _, r := range tc.expectedRS {
+				expectedRS.Add(MustParseRuleWithOpts(r, opts))
+			}
+			if !NewRuleSet(result.Rules...).Equal(expectedRS) {
+				t.Fatalf("Expected ruleset %v but got: %v", expectedRS, result.Rules)
 			}
 		})
 	}
